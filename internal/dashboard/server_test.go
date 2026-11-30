@@ -333,6 +333,15 @@ func TestFamilyRemovalFailureMessageSurfacesAppleDeactivatedFreeze(t *testing.T)
 	}
 }
 
+func TestFamilyDisbandFailureMessage(t *testing.T) {
+	if msg := familyDisbandFailureMessage("leaveFamily HTTP=422 keys=status,status-message status=1,status-message=This action cannot be completed at this time."); !strings.Contains(msg, "锁定/风控停用") {
+		t.Fatalf("unexpected disband 422 message: %q", msg)
+	}
+	if msg := familyDisbandFailureMessage("refusing to disband a family that still contains child accounts"); !strings.Contains(msg, "儿童账号") {
+		t.Fatalf("unexpected disband child message: %q", msg)
+	}
+}
+
 func TestSameFamilySummaryRequiresCurrentMatchingMember(t *testing.T) {
 	organizer := &control.FamilyInfo{Member: true, Organizer: true, Members: 3, Organizers: 1, StorageKnown: true, StorageBytes: 50 << 30}
 	member := &control.FamilyInfo{Member: true, Members: 3, Organizers: 1, StorageKnown: true, StorageBytes: 50 << 30}

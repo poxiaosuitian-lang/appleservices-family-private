@@ -969,6 +969,7 @@ function render(view) {
   $('familyJoinStorageButton').disabled = busy || !activated || !selectedFamily?.member || !selectedFamily?.storage_known || !selectedFamily?.storage_available || selectedFamily?.storage_participating;
   $('familyRemoveMember').disabled = busy || !selectedFamily?.organizer;
   $('familyRemoveButton').disabled = busy || !selectedFamily?.organizer || !$('familyRemoveMember').value;
+  if ($('familyDisbandButton')) $('familyDisbandButton').disabled = busy || !selectedFamily?.organizer || (selectedFamily?.children || 0) > 0;
 
   const ownHME = hasPaidStorage(view) && !view.storage_stale;
   const hmeEligible = ownHME || (!!selectedFamily?.member && !selectedFamily?.organizer && selectedFamily?.storage_known && selectedFamily?.storage_participating && selectedFamily?.storage_available && selectedFamily?.storage_enabled);
@@ -1205,6 +1206,7 @@ async function action(name, extra = {}, options = {}) {
     }
     if (result.family) {
       if (name === 'family-remove-member') activity('家庭成员已移出并完成双边核验');
+      else if (name === 'family-disband') activity('家庭已解散并完成核验');
       else if (result.family.member) activity('家庭成员状态已确认');
       if (result.family.storage_participating) activity('家庭共享储存已启用');
     }
@@ -1343,6 +1345,11 @@ $('familyRemoveButton').addEventListener('click', () => {
   const label = $('familyRemoveMember').selectedOptions[0]?.textContent || target;
   if (!confirm('确认将 ' + label + ' 移出当前家庭？该账号会立即失去共享 iCloud+，之后仍可重新拉入。购买共享和位置共享不会开启。')) return;
   action('family-remove-member', { code: target });
+});
+$('familyDisbandButton')?.addEventListener('click', () => {
+  if (!familyInfo?.organizer || (familyInfo?.children || 0) > 0) return;
+  if (!confirm('确认解散当前家庭？所有成员会立即退出家庭并失去共享 iCloud+，母号将恢复为未组建家庭状态。')) return;
+  action('family-disband');
 });
 $('hmeListButton').addEventListener('click', () => action('hme-list'));
 $('hmeGenerateButton').addEventListener('click', () => action('hme-generate'));

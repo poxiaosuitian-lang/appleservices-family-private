@@ -880,6 +880,104 @@ func (s *Server) removeFamilyMember(ctx context.Context, organizer *Account, tar
 	return control.Result{OK: true, Message: message, Stage: stage, Family: organizerFamily}
 }
 
+func familyDisbandFailureMessage(output string) string {
+	switch {
+	case strings.Contains(output, "child accounts"):
+		return "Apple 不允许直接解散仍包含儿童账号的家庭，需先转移儿童账号"
+	case strings.Contains(output, "This action cannot be completed at this time."), strings.Contains(output, "HTTP=422"):
+		return "Apple 服务端拒绝解散家庭（This action cannot be completed at this time.）：家庭中可能包含已被 Apple 锁定/风控停用的成员，Apple 当前冻结了该成员的移出与家庭解散"
+	default:
+		return "家庭解散未完成；请先重新读取家庭状态核对，不要重复提交"
+	}
+}
+
+func (s *Server) disbandFamily(ctx context.Context, organizer *Account) control.Result {
+	if organizer == nil || !acceptedCheckpointReady(organizer.Dir, organizer.AppleID) {
+		return control.Result{Message: "母号尚未完成 iCloud 激活", Stage: "family-preflight"}
+	}
+	helper := filepath.Join(filepath.Dir(s.config.Worker), "familyinspect.exe")
+	if info, statErr := os.Stat(helper); statErr != nil || !info.Mode().IsRegular() {
+		return control.Result{Message: "家庭工具不可用，请重新构建本地后台", Stage: "family-worker"}
+	}
+	prevFamily, _, _ := readFamilyCache(organizer)
+	var prevHashes []string
+	if prevFamily != nil {
+		prevHashes = append(prevHashes, prevFamily.MemberHashes...)
+	}
+
+	s.accountsMu.Lock()
+	accounts := append([]*Account(nil), s.accounts...)
+	s.accountsMu.Unlock()
+
+	actionCtx, cancel := context.WithTimeout(ctx, 110*time.Second)
+	defer cancel()
+	command := exec.CommandContext(actionCtx, helper, "-dir", organizer.Dir, "-disband-family", "-safe-json")
+	backgroundexec.Configure(command)
+	command.Env = os.Environ()
+	var output bytes.Buffer
+	command.Stdout = &output
+	command.Stderr = &output
+	runErr := command.Run()
+	if runErr != nil {
+		// Apple may have removed unlocked members before rejecting a locked member.
+		// Refresh organizer and detached members so the dashboard cache reflects truth.
+		refreshCtx, refreshCancel := context.WithTimeout(context.Background(), 35*time.Second)
+		latest, latestErr := runFamilyStatus(refreshCtx, helper, organizer, false)
+		refreshCancel()
+		if latestErr == nil && latest != nil {
+			if latest.Organizer {
+				latest.OrganizerAccount, latest.OrganizerName = organizer.ID, organizer.Name
+			}
+			_, _ = writeFamilyCache(organizer, latest)
+			for _, candidate := range accounts {
+				if candidate == nil || candidate.ID == organizer.ID {
+					continue
+				}
+				h := accountBindingHash(candidate.AppleID)
+				if h != "" && slices.Contains(prevHashes, h) && !slices.Contains(latest.MemberHashes, h) {
+					_, _ = writeFamilyCache(candidate, &control.FamilyInfo{Member: false})
+				}
+			}
+		}
+		return control.Result{Message: familyDisbandFailureMessage(output.String()), Stage: "family-disband", Family: latest}
+	}
+	organizerFamily, parseErr := parseFamilyStatus(output.String())
+	if parseErr != nil || organizerFamily.Member || organizerFamily.Organizer || organizerFamily.Members != 0 {
+		return control.Result{Message: "Apple 已响应，但母号解散回读不完整；请刷新核对，不要重复提交", Stage: "family-disband-readback"}
+	}
+	_, organizerCacheErr := writeFamilyCache(organizer, organizerFamily)
+
+	var memberCacheErr error
+	for _, candidate := range accounts {
+		if candidate == nil || candidate.ID == organizer.ID {
+			continue
+		}
+		h := accountBindingHash(candidate.AppleID)
+		cached, _, _ := readFamilyCache(candidate)
+		wasMember := (h != "" && slices.Contains(prevHashes, h)) || (cached != nil && cached.OrganizerAccount == organizer.ID)
+		if !wasMember {
+			continue
+		}
+		memberCtx, memberCancel := context.WithTimeout(context.Background(), 25*time.Second)
+		memberFamily, memberErr := runFamilyStatus(memberCtx, helper, candidate, false)
+		memberCancel()
+		if memberErr == nil && memberFamily != nil {
+			if _, err := writeFamilyCache(candidate, memberFamily); err != nil {
+				memberCacheErr = err
+			}
+		} else if _, err := writeFamilyCache(candidate, &control.FamilyInfo{Member: false}); err != nil {
+			memberCacheErr = err
+		}
+	}
+	message := "家庭已解散，并通过母号状态回读确认"
+	stage := "family-disbanded"
+	if organizerCacheErr != nil || memberCacheErr != nil {
+		message += "；部分本地缓存未完整保存，请刷新核对"
+		stage = "family-disband-cache-warning"
+	}
+	return control.Result{OK: true, Message: message, Stage: stage, Family: organizerFamily}
+}
+
 func cacheSafeActionResult(account *Account, result *control.Result) {
 	if account == nil || result == nil {
 		return
@@ -1455,6 +1553,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			if selected != nil && action.Action == "family-remove-member" {
 				result = s.removeFamilyMember(r.Context(), selected, action.Code)
+				json.NewEncoder(w).Encode(result)
+				return
+			}
+			if selected != nil && action.Action == "family-disband" {
+				result = s.disbandFamily(r.Context(), selected)
 				json.NewEncoder(w).Encode(result)
 				return
 			}
