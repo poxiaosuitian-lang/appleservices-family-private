@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Laky-64/appleservices/aps"
 	"github.com/Laky-64/appleservices/icloud"
 	"github.com/Laky-64/appleservices/internal/apppassword"
 	"github.com/Laky-64/appleservices/internal/backgroundexec"
@@ -61,8 +62,12 @@ type Server struct {
 	registryNote string
 	// provisionMacPush is replaceable only by package tests. Production uses
 	// the pinned native Mac APS bootstrap configured by cmd/dashboard.
-	provisionMacPush  func(context.Context, string) error
-	generateLocalCode func(context.Context, nativeadi.Config) (string, error)
+	provisionMacPush   func(context.Context, string) error
+	generateLocalCode  func(context.Context, nativeadi.Config) (string, error)
+	standbyPushMu      sync.Mutex
+	standbyPush        map[string]*standbyAccountPush
+	newStandbyPush     func(aps.State) (standbyPushTransport, error)
+	respondStandbyPush func(context.Context, nativeadi.Config, string, string, int, string, bool) (string, error)
 }
 type Status struct {
 	PasswordRemembered   bool      `json:"password_remembered"`
@@ -203,6 +208,12 @@ func (s *Server) listAccounts(ctx context.Context) []AccountView {
 			item.Message = account.message
 		}
 		account.mu.Unlock()
+		if !status.Running {
+			if pending := s.standbyPending(account); pending != nil {
+				item.HasPending = true
+				item.PendingKind = pending.Kind
+			}
+		}
 		out = append(out, item)
 	}
 	return out
@@ -282,6 +293,7 @@ func (s *Server) removeAccount(ctx context.Context, id string) control.Result {
 	if err := s.stopIn(ctx, target.Dir); err != nil {
 		return control.Result{Message: "请先停止该账号的后台"}
 	}
+	s.stopStandbyPush(target.ID)
 	if err := saveRegistry(s.config.Dir, remaining); err != nil {
 		return control.Result{Message: "无法保存账号列表"}
 	}
@@ -304,7 +316,11 @@ func maskAccount(appleID string) string {
 
 func (s *Server) URL() string { return "http://" + s.listener.Addr().String() }
 func (s *Server) Serve(ctx context.Context) error {
-	go func() { <-ctx.Done(); s.http.Close() }()
+	go func() {
+		<-ctx.Done()
+		s.stopAllStandbyPush()
+		s.http.Close()
+	}()
 	err := s.http.Serve(s.listener)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
@@ -1086,6 +1102,21 @@ func (s *Server) snapshotFor(ctx context.Context, id string) view {
 	if account != nil && !result.Status.Running {
 		_, localErr := localDeviceConfig(account)
 		result.LocalCodeAvailable = localErr == nil
+		if s.standbyPushConnected(account) {
+			result.Status.PushConnected = true
+		}
+		if pending := s.standbyPending(account); pending != nil {
+			result.Pending = pending
+		}
+	}
+	if account != nil && result.Pending != nil {
+		for index := range result.Accounts {
+			if result.Accounts[index].ID == account.ID {
+				result.Accounts[index].HasPending = true
+				result.Accounts[index].PendingKind = result.Pending.Kind
+				break
+			}
+		}
 	}
 	return result
 }
@@ -1164,6 +1195,7 @@ func (s *Server) startInModeInternal(ctx context.Context, dir string, creds cred
 	}
 	s.setLaunching(account, true)
 	defer s.setLaunching(account, false)
+	s.stopStandbyPushForDir(dir)
 	if current.Running {
 		if err := s.stopIn(ctx, dir); err != nil {
 			return control.Result{Message: err.Error()}
@@ -1333,6 +1365,7 @@ func (s *Server) setMessage(account *Account, message string) {
 
 func (s *Server) Bootstrap(ctx context.Context, appleID, password string, resumeAccounts bool) {
 	go s.runRecoveryListeners(ctx)
+	go s.runStandbyPushListeners(ctx)
 	if appleID != "" && password != "" {
 		go func() {
 			result := s.Start(ctx, credentials{AppleID: appleID, Password: password})
@@ -1578,6 +1611,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if (action.Action == "storage-info" || action.Action == "storage-plan") && selected != nil && acceptedCheckpointReady(dir, selected.AppleID) {
 				result = s.acceptedStorageAction(r.Context(), selected, action.Action == "storage-plan")
 				cacheSafeActionResult(selected, &result)
+				json.NewEncoder(w).Encode(result)
+				return
+			}
+			if selected != nil && (action.Action == "allow" || action.Action == "deny") && !s.readStatusFrom(dir).Running {
+				result = s.standbyPushAction(r.Context(), selected, action)
 				json.NewEncoder(w).Encode(result)
 				return
 			}

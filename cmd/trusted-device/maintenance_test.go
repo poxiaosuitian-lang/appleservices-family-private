@@ -37,6 +37,9 @@ func (s *fakeMaintainedLogin) SaveSession() error { s.saved++; return s.saveErr 
 func (s *fakeMaintainedLogin) RespondToSignIn(string, bool) error {
 	panic("maintenance must not approve requests")
 }
+func (s *fakeMaintainedLogin) RespondToAuthPush(int, string, bool) error {
+	panic("maintenance must not approve requests")
+}
 func (s *fakeMaintainedLogin) BeginAccountValidation() error                          { return nil }
 func (s *fakeMaintainedLogin) SubmitCode(appleservices.TwoFactorMethod, string) error { return nil }
 

@@ -71,6 +71,7 @@ type maintainedLogin interface {
 	AccountDevices() ([]appleservices.AccountDevice, error)
 	SaveSession() error
 	RespondToSignIn(string, bool) error
+	RespondToAuthPush(int, string, bool) error
 	BeginAccountValidation() error
 	SubmitCode(appleservices.TwoFactorMethod, string) error
 }

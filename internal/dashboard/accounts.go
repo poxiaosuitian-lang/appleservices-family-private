@@ -45,6 +45,8 @@ type AccountView struct {
 	FamilyOrganizerAccount string `json:"family_organizer_account,omitempty"`
 	FamilyStale            bool   `json:"family_stale"`
 	FamilyCheckedAt        string `json:"family_checked_at,omitempty"`
+	HasPending             bool   `json:"has_pending,omitempty"`
+	PendingKind            string `json:"pending_kind,omitempty"`
 	Message                string `json:"message,omitempty"`
 }
 

@@ -5,7 +5,12 @@ import (
 	"errors"
 )
 
-const IDMSAuthTopic = "com.apple.idmsauth"
+const (
+	IDMSAuthTopic        = "com.apple.idmsauth"
+	SignInRequestCommand = 100
+	UnlockAccountCommand = 310
+	CancelRequestCommand = 400
+)
 
 var ErrUnhandledNotice = errors.New("aps: unsupported IDMS notice")
 
@@ -39,11 +44,11 @@ func ParseEvent(payload []byte) (Event, error) {
 		return Event{Unsupported: true, NoticeSize: len(payload)}, errors.New("aps: invalid IDMS JSON")
 	}
 	switch event.Command {
-	case 100:
+	case SignInRequestCommand, UnlockAccountCommand:
 		if event.AccountID == "" || event.TransactionID == "" {
 			return Event{}, errors.New("aps: sign-in notification missing account or transaction")
 		}
-	case 400:
+	case CancelRequestCommand:
 		if event.PreviousTransactionID == "" {
 			return Event{}, errors.New("aps: cancellation missing transaction")
 		}

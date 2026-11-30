@@ -582,7 +582,7 @@ function renderAccounts(view) {
   const list = $('accountList');
   if (!list) return;
   const accounts = view.accounts || [];
-  const key = JSON.stringify([view.selected, accounts.map(account => [account.id, account.name, account.state, account.running, account.authenticated, account.icloud_activated, account.icloud_plus, account.family_organizer, account.family_member, account.family_stale, account.family_organizer_account])]);
+  const key = JSON.stringify([view.selected, accounts.map(account => [account.id, account.name, account.state, account.running, account.authenticated, account.icloud_activated, account.icloud_plus, account.family_organizer, account.family_member, account.family_stale, account.family_organizer_account, account.has_pending, account.pending_kind])]);
   if (key === accountsRenderKey) return;
   accountsRenderKey = key;
   const cachedOrganizers = accounts.filter(isMotherAccount);
@@ -621,11 +621,13 @@ function renderAccounts(view) {
     }
     const small = document.createElement('small');
     const partial = deviceVerificationNeeded(account);
-    const state = partial ? '设备需验证' : account.running ? (account.authenticated ? '在线' : needsReconnect(account.state) ? '需重连' : codeEntryStates.has(account.state) ? '待验证' : '连接中') : account.icloud_activated ? 'iCloud 已激活' : '已停止';
-    small.textContent = account.family_organizer ? '家庭组织者 · ' + state : child ? '家庭成员 · ' + state : organizer ? 'iCloud+ · ' + state : account.running && account.authenticated && !partial ? '在线工作区' : state;
+    const pendingHint = account.has_pending ? (account.pending_kind === 'unlock' ? '待审批解锁' : '待审批请求') : '';
+    const baseState = partial ? '设备需验证' : account.running ? (account.authenticated ? '在线' : needsReconnect(account.state) ? '需重连' : codeEntryStates.has(account.state) ? '待验证' : '连接中') : account.icloud_activated ? 'iCloud 已激活' : '已停止';
+    const state = pendingHint ? pendingHint + ' · ' + baseState : baseState;
+    small.textContent = account.family_organizer ? '家庭组织者 · ' + state : child ? '家庭成员 · ' + state : organizer ? 'iCloud+ · ' + state : account.running && account.authenticated && !partial && !pendingHint ? '在线工作区' : state;
     copy.append(strong, small);
     const dot = document.createElement('i');
-    dot.className = account.running && account.authenticated && !partial ? 'on' : account.running ? 'waiting' : account.icloud_activated ? 'activated' : '';
+    dot.className = account.has_pending ? 'waiting' : account.running && account.authenticated && !partial ? 'on' : account.running ? 'waiting' : account.icloud_activated ? 'activated' : '';
     item.append(avatar, copy, dot);
     item.addEventListener('click', () => {
       selectedAccount = account.id;
@@ -1007,14 +1009,28 @@ function render(view) {
   renderDevices(view.devices);
 
   const pending = view.pending;
+  const anyPoolPending = (view.accounts || []).some(item => item.has_pending);
   $('requests').classList.toggle('has-pending', !!pending);
   const reqSymbol = $('requestContent')?.querySelector('.request-symbol');
   if (reqSymbol) reqSymbol.textContent = pending ? '!' : '✓';
-  $('requestDot').hidden = !pending;
-  $('requestTag').textContent = pending ? '待处理' : '等待请求';
+  $('requestDot').hidden = !pending && !anyPoolPending;
+  $('requestTag').textContent = pending ? (pending.kind === 'unlock' ? '待解锁审批' : '待处理') : '等待请求';
   $('requestTag').classList.toggle('pending', !!pending);
-  $('requestTitle').textContent = pending ? (pending.kind === 'circle' ? '官方客户端配对验证' : '收到新的 Apple 登录请求') : '没有待处理的登录请求';
-  $('requestText').textContent = pending ? (pending.kind === 'circle' ? '允许后会显示配对码，请输入到发起验证的官方客户端。' : '请确认这是你正在进行的登录。') : '';
+  $('requestTitle').textContent = pending
+    ? (pending.kind === 'unlock' ? '收到 Mac 解锁账户请求' : pending.kind === 'circle' ? '官方客户端配对验证' : '收到新的 Apple 登录请求')
+    : '没有待处理的登录请求';
+  $('requestText').textContent = pending
+    ? (pending.kind === 'unlock'
+      ? 'Apple 请求使用此虚拟 Mac 解锁你的 Apple 账户（iforgot.apple.com）。点击“允许解锁账户”后即可返回网页继续操作。'
+      : pending.kind === 'circle'
+        ? '允许后会显示配对码，请输入到发起验证的官方客户端。'
+        : '请确认这是你正在进行的登录。')
+    : '';
+  $('allowButton').textContent = pending?.kind === 'unlock'
+    ? '允许解锁账户'
+    : pending?.kind === 'circle'
+      ? '允许并显示配对码'
+      : '允许并显示验证码';
   $('requestActions').hidden = !pending;
   $('allowButton').disabled = busy;
   $('denyButton').disabled = busy;
@@ -1033,7 +1049,7 @@ function render(view) {
     lastRefresh = status.last_refresh_at;
   }
   if (pending && lastRequest !== pending.id) {
-    activity('收到新的登录请求', pending.received_at);
+    activity(pending.kind === 'unlock' ? '收到 Mac 解锁账户请求' : pending.kind === 'circle' ? '收到客户端配对请求' : '收到新的登录请求', pending.received_at);
     lastRequest = pending.id;
   }
   if (view.message && !running) $('sessionDescription').textContent = view.message;
@@ -1561,7 +1577,7 @@ function applyRoute() {
     icloud: ['iCloud+', '查询云端储存容量，核验报价并开通可用的订阅方案。', '订阅与云端容量'],
     overview: ['设备与登录', '在一处管理设备身份、后台守护状态、家庭共享与安全验证码。', '你的 Apple 工作空间'],
     devices: ['我的设备', '查看和刷新当前账号关联的受信任硬件与本机虚拟身份。', '已关联硬件与身份'],
-    requests: ['登录请求', '实时审批 Apple 设备发来的登录确认与官方客户端配对。', '双重认证审批']
+    requests: ['登录请求', '实时审批 Apple 发来的登录确认、Mac 解锁账户请求与官方客户端配对。', '安全审批与解锁']
   };
   document.querySelector('main').className = 'view-' + page;
   document.querySelector('.page-header h1').textContent = titles[page][0];

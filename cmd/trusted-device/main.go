@@ -583,6 +583,7 @@ func run() (runErr error) {
 	var pendingMu sync.Mutex
 	var pending string
 	var pendingKind string
+	var pendingCommand int
 	sendCircle := func(event aps.Event, response circle.Response) error {
 		sender, ok := active.(interface {
 			RespondToCircle(appleservices.CircleReply) error
@@ -1654,9 +1655,39 @@ func run() (runErr error) {
 		pendingMu.Lock()
 		transaction := pending
 		kind := pendingKind
+		commandNum := pendingCommand
 		pendingMu.Unlock()
 		if action != "code" && (transaction == "" || (visibleRequestID != "" && visibleRequestID != requestID(transaction))) {
 			return control.Result{Message: "登录请求已取消或发生变化"}
+		}
+		if kind == "unlock" && action != "code" {
+			pendingMu.Lock()
+			same := pending == transaction && pendingKind == "unlock"
+			pendingMu.Unlock()
+			if !same {
+				return control.Result{Message: "解锁请求已取消或发生变化"}
+			}
+			cmdCode := commandNum
+			if cmdCode == 0 {
+				cmdCode = aps.UnlockAccountCommand
+			}
+			if active.RespondToAuthPush(cmdCode, transaction, action == "allow") != nil {
+				return control.Result{Message: "Apple 未接受本次 Mac 解锁响应"}
+			}
+			pendingMu.Lock()
+			if pending == transaction {
+				pending = ""
+				pendingKind = ""
+				pendingCommand = 0
+				if panel != nil {
+					panel.SetPending(nil)
+				}
+			}
+			pendingMu.Unlock()
+			if action == "allow" {
+				return control.Result{OK: true, Message: "已批准此 Mac 解锁 Apple 账户请求，请回到网页继续操作"}
+			}
+			return control.Result{OK: true, Message: "已拒绝该解锁请求"}
 		}
 		code := ""
 		if action == "allow" && kind == "circle" {
@@ -1768,6 +1799,7 @@ func run() (runErr error) {
 			pendingMu.Lock()
 			pending = ""
 			pendingKind = ""
+			pendingCommand = 0
 			circles = newCircleManager(accountID, client.DSID)
 			if status.PairingState != "" {
 				status.PairingState = "interrupted"
@@ -1876,13 +1908,23 @@ func run() (runErr error) {
 					pendingKind = ""
 				}
 				pending = event.TransactionID
+				pendingCommand = 100
 				if panel != nil && !preserveCircle {
 					panel.SetPending(&control.Pending{ID: requestID(pending), Kind: pendingKind, ReceivedAt: time.Now().UTC()})
+				}
+			}
+			if event.Command == aps.UnlockAccountCommand {
+				pending = event.TransactionID
+				pendingKind = "unlock"
+				pendingCommand = aps.UnlockAccountCommand
+				if panel != nil {
+					panel.SetPending(&control.Pending{ID: requestID(pending), Kind: "unlock", ReceivedAt: time.Now().UTC()})
 				}
 			}
 			if event.Command == 400 && pending == event.PreviousTransactionID {
 				pending = ""
 				pendingKind = ""
+				pendingCommand = 0
 				if panel != nil {
 					panel.SetPending(nil)
 				}
@@ -1927,6 +1969,15 @@ func run() (runErr error) {
 					fmt.Fprintln(os.Stderr, "An AuthKit sign-in request arrived for this account. Code generation is unavailable in observation mode.")
 				} else {
 					fmt.Fprintln(os.Stderr, "A sign-in request arrived for this account. Type allow to display a code, deny to reject it, or press Enter to ignore.")
+				}
+			}
+			if event.Command == aps.UnlockAccountCommand {
+				if *background {
+					fmt.Fprintln(os.Stderr, "An AuthKit account-unlock request arrived for this account; awaiting explicit approval in dashboard.")
+				} else if *listenOnly {
+					fmt.Fprintln(os.Stderr, "An AuthKit account-unlock request arrived for this account. Approval is unavailable in observation mode.")
+				} else {
+					fmt.Fprintln(os.Stderr, "An account-unlock request arrived for this Mac. Type allow to approve unlock, deny to reject it, or press Enter to ignore.")
 				}
 			}
 			if event.Command == 400 {

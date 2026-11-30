@@ -79,16 +79,27 @@ func (l *Login) AccountDevices() ([]AccountDevice, error) {
 }
 
 func (l *Login) RespondToSignIn(transaction string, allow bool) error {
+	return l.RespondToAuthPush(100, transaction, allow)
+}
+
+func (l *Login) RespondToAuthPush(command int, transaction string, allow bool) error {
 	if l.client == nil || l.needsTwoFactor {
 		return errors.New("appleservices: complete authentication before responding to a sign-in")
 	}
+	if command == 100 {
+		if legacy, ok := l.backend.(interface {
+			RespondToSignIn(map[string]any, string, bool) error
+		}); ok {
+			return legacy.RespondToSignIn(l.result.SessionPayload, transaction, allow)
+		}
+	}
 	backend, ok := l.backend.(interface {
-		RespondToSignIn(map[string]any, string, bool) error
+		RespondToAuthPush(map[string]any, int, string, bool) error
 	})
 	if !ok {
 		return errors.New("appleservices: backend cannot respond to sign-in notifications")
 	}
-	return backend.RespondToSignIn(l.result.SessionPayload, transaction, allow)
+	return backend.RespondToAuthPush(l.result.SessionPayload, command, transaction, allow)
 }
 
 func (l *Login) RespondToCircle(reply CircleReply) error {

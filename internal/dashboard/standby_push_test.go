@@ -1,0 +1,188 @@
+package dashboard
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	appleservices "github.com/Laky-64/appleservices"
+	"github.com/Laky-64/appleservices/aps"
+	"github.com/Laky-64/appleservices/internal/control"
+	"github.com/Laky-64/appleservices/nativeadi"
+)
+
+type fakeStandbyPush struct {
+	token   []byte
+	events  chan aps.Event
+	closed  chan struct{}
+	closeMu sync.Once
+}
+
+func newFakeStandbyPush(token []byte) *fakeStandbyPush {
+	return &fakeStandbyPush{
+		token:  append([]byte(nil), token...),
+		events: make(chan aps.Event, 8),
+		closed: make(chan struct{}),
+	}
+}
+
+func (f *fakeStandbyPush) Connect(context.Context) error { return nil }
+func (f *fakeStandbyPush) State() aps.State              { return aps.State{Token: append([]byte(nil), f.token...)} }
+func (f *fakeStandbyPush) Close() error {
+	f.closeMu.Do(func() { close(f.closed) })
+	return nil
+}
+
+func (f *fakeStandbyPush) Listen(ctx context.Context, handle func(aps.Event) error) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-f.closed:
+			return nil
+		case ev := <-f.events:
+			if err := handle(ev); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func standbyFixture(t *testing.T, seed byte) (*Account, []byte) {
+	t.Helper()
+	account := localCodeFixture(t, seed)
+	token := bytes.Repeat([]byte{seed}, 32)
+	sessionData, _ := json.Marshal(appleservices.Session{
+		AppleID:             account.AppleID,
+		DSID:                "adsid-fixture",
+		DeviceIdentityToken: "device-id-token",
+		Tokens:              map[string]string{"com.apple.gs.idms.hb": "hb-token-fixture"},
+	})
+	pushData, _ := json.Marshal(aps.State{Token: token})
+	if err := os.WriteFile(filepath.Join(account.Dir, "session.json"), sessionData, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(account.Dir, "push.json"), pushData, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return account, token
+}
+
+func TestStandbyPushReceivesAndApprovesMacUnlockWhileAccountStopped(t *testing.T) {
+	server, err := New(Config{Dir: t.TempDir(), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.listener.Close()
+
+	account, token := standbyFixture(t, 7)
+	server.accounts = []*Account{account}
+
+	fake := newFakeStandbyPush(token)
+	server.newStandbyPush = func(st aps.State) (standbyPushTransport, error) {
+		if !bytes.Equal(st.Token, token) {
+			t.Fatal("standby push received wrong account token")
+		}
+		return fake, nil
+	}
+
+	var gotCmd int
+	var gotTx, gotADSID, gotHB string
+	var gotAllow bool
+	server.respondStandbyPush = func(_ context.Context, cfg nativeadi.Config, adsid, hb string, cmd int, tx string, allow bool) (string, error) {
+		if cfg.Identifier[0] != 7 {
+			t.Fatal("wrong account device config used for unlock approval")
+		}
+		gotADSID, gotHB, gotCmd, gotTx, gotAllow = adsid, hb, cmd, tx, allow
+		return "", nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	server.reconcileStandbyPush(ctx)
+	defer server.stopAllStandbyPush()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !server.standbyPushConnected(account) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !server.standbyPushConnected(account) {
+		t.Fatal("standby push did not connect for stopped account")
+	}
+
+	// Foreign ADSID push must be ignored.
+	fake.events <- aps.Event{Command: aps.UnlockAccountCommand, AccountID: "foreign-adsid", TransactionID: "foreign-txn"}
+	// Matching cmd=310 unlock push must surface in Pending and AccountView.
+	fake.events <- aps.Event{Command: aps.UnlockAccountCommand, AccountID: "adsid-fixture", TransactionID: "unlock-txn-777"}
+
+	var snap view
+	for time.Now().Before(deadline) {
+		snap = server.snapshotFor(context.Background(), account.ID)
+		if snap.Pending != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if snap.Status.Running || snap.Status.Authenticated || !snap.Status.PushConnected {
+		t.Fatalf("unexpected stopped-account status: %+v", snap.Status)
+	}
+	if snap.Pending == nil || snap.Pending.Kind != "unlock" || snap.Pending.ID != standbyRequestID("unlock-txn-777") {
+		t.Fatalf("expected pending unlock request, got %+v", snap.Pending)
+	}
+	if len(snap.Accounts) != 1 || !snap.Accounts[0].HasPending || snap.Accounts[0].PendingKind != "unlock" {
+		t.Fatalf("account list did not advertise pending unlock: %+v", snap.Accounts)
+	}
+
+	// Approve the Mac unlock request via /api/action while the worker remains stopped.
+	reqBody := `{"action":"allow","request_id":"` + snap.Pending.ID + `"}`
+	req := httptest.NewRequest("POST", server.URL()+"/api/action?account="+account.ID, strings.NewReader(reqBody))
+	req.Header.Set("X-App-Token", server.token)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+
+	var result control.Result
+	if json.Unmarshal(rec.Body.Bytes(), &result) != nil || !result.OK || result.Code != "" {
+		t.Fatalf("unexpected unlock approval result: %+v (%s)", result, rec.Body.String())
+	}
+	if gotADSID != "adsid-fixture" || gotHB != "hb-token-fixture" || gotCmd != 310 || gotTx != "unlock-txn-777" || !gotAllow {
+		t.Fatalf("unexpected responder args: adsid=%q hb=%q cmd=%d tx=%q allow=%v", gotADSID, gotHB, gotCmd, gotTx, gotAllow)
+	}
+	if after := server.snapshotFor(context.Background(), account.ID); after.Pending != nil {
+		t.Fatal("approved unlock request remained pending")
+	}
+
+	// Cancellation (cmd=400) clears pending request.
+	fake.events <- aps.Event{Command: aps.UnlockAccountCommand, AccountID: "adsid-fixture", TransactionID: "unlock-txn-888"}
+	for time.Now().Before(time.Now().Add(time.Second)) {
+		if server.standbyPending(account) != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	fake.events <- aps.Event{Command: aps.CancelRequestCommand, PreviousTransactionID: "unlock-txn-888"}
+	for time.Now().Before(time.Now().Add(time.Second)) {
+		if server.standbyPending(account) == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if server.standbyPending(account) != nil {
+		t.Fatal("cmd=400 cancellation did not clear standby pending request")
+	}
+
+	// Stopping for worker launch closes the standby socket synchronously.
+	server.stopStandbyPushForDir(account.Dir)
+	select {
+	case <-fake.closed:
+	default:
+		t.Fatal("stopStandbyPushForDir did not close standby push transport")
+	}
+}

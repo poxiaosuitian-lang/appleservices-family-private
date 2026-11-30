@@ -112,3 +112,46 @@ func TestSignInApprovalUsesServerButtonAndRejectsBodyError(t *testing.T) {
 		t.Fatal("accepted an approval rejected in a successful HTTP response")
 	}
 }
+
+func TestUnlockApprovalSendsCmd310WithHeartbeatToken(t *testing.T) {
+	var seenCmd int64
+	var seenAction, seenTxn string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Apple-HB-Token") != base64.StdEncoding.EncodeToString([]byte("test-adsid:hb-secret")) {
+			t.Errorf("unexpected X-Apple-HB-Token: %q", r.Header.Get("X-Apple-HB-Token"))
+		}
+		if r.Header.Get("X-Apple-I-UrlSwitch-Info") != base64.StdEncoding.EncodeToString([]byte("test-adsid:teardown")) {
+			t.Errorf("unexpected X-Apple-I-UrlSwitch-Info: %q", r.Header.Get("X-Apple-I-UrlSwitch-Info"))
+		}
+		data, _ := io.ReadAll(r.Body)
+		var packet map[string]any
+		if _, err := plist.Unmarshal(data, &packet); err != nil {
+			t.Error(err)
+		}
+		req, _ := packet["Request"].(map[string]any)
+		seenCmd, _ = asInt64(req["cmd"])
+		seenAction, _ = req["action"].(string)
+		seenTxn, _ = req["txnid"].(string)
+		w.WriteHeader(200)
+	}))
+	defer server.Close()
+	original := deviceTeardownURL
+	deviceTeardownURL = server.URL
+	defer func() { deviceTeardownURL = original }()
+
+	if err := RespondToAuthPushWithToken(deviceTestAnisette{}, "test-adsid", "hb-secret", 310, "unlock-txn-42", true); err != nil {
+		t.Fatalf("unlock approval failed: %v", err)
+	}
+	if seenCmd != 310 || seenAction != "defbtn" || seenTxn != "unlock-txn-42" {
+		t.Fatalf("unexpected teardown body: cmd=%d action=%q txnid=%q", seenCmd, seenAction, seenTxn)
+	}
+	if err := RespondToAuthPushWithToken(deviceTestAnisette{}, "test-adsid", "hb-secret", 310, "unlock-txn-43", false); err != nil {
+		t.Fatalf("unlock denial failed: %v", err)
+	}
+	if seenCmd != 310 || seenAction != "albtn" || seenTxn != "unlock-txn-43" {
+		t.Fatalf("unexpected deny teardown body: cmd=%d action=%q txnid=%q", seenCmd, seenAction, seenTxn)
+	}
+	if err := RespondToAuthPushWithToken(deviceTestAnisette{}, "test-adsid", "hb-secret", 999, "unlock-txn-44", true); err == nil {
+		t.Fatal("unsupported AuthKit push command was accepted")
+	}
+}
