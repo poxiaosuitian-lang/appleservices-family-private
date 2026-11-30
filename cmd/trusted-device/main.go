@@ -1227,6 +1227,64 @@ func run() (runErr error) {
 			return control.Result{OK: true, Message: "实时验证码已在同一 Store 会话中通过；未提交购买", StoreAuthentication: info}
 		}
 
+		if action == "itunes-onboard-us" {
+			onboarder, ok := active.(interface {
+				OnboardUSStore(context.Context, icloud.USStoreBillingAddress, func() (string, error)) (*icloud.StoreOnboardingInfo, error)
+			})
+			if !ok {
+				return control.Result{Message: "请重新连接账号加载美区 iTunes 开通协议", Stage: "worker-upgrade-required"}
+			}
+			queryCtx, done := context.WithTimeout(actionCtx, 170*time.Second)
+			defer done()
+			addr := icloud.DefaultUSStoreBillingAddress()
+			if strings.TrimSpace(commandNote) != "" {
+				var custom icloud.USStoreBillingAddress
+				if json.Unmarshal([]byte(commandNote), &custom) != nil {
+					return control.Result{Stage: "itunes-onboard-address-input", Message: "美区账单地址参数格式无效"}
+				}
+				if custom.FirstName != "" {
+					addr.FirstName = custom.FirstName
+				}
+				if custom.LastName != "" {
+					addr.LastName = custom.LastName
+				}
+				if custom.Street1 != "" {
+					addr.Street1 = custom.Street1
+				}
+				if custom.Street2 != "" {
+					addr.Street2 = custom.Street2
+				}
+				if custom.City != "" {
+					addr.City = custom.City
+				}
+				if custom.State != "" {
+					addr.State = custom.State
+				}
+				if custom.PostalCode != "" {
+					addr.PostalCode = custom.PostalCode
+				}
+				if custom.PhoneAreaCode != "" {
+					addr.PhoneAreaCode = custom.PhoneAreaCode
+				}
+				if custom.PhoneNumber != "" {
+					addr.PhoneNumber = custom.PhoneNumber
+				}
+			}
+			info, err := onboarder.OnboardUSStore(queryCtx, addr, func() (string, error) { return generateCode(queryCtx) })
+			if err != nil {
+				result := control.Result{Stage: "itunes-onboard-failed", Message: "美区 iTunes Store 开通未完成"}
+				var failure *icloud.StorageError
+				if errors.As(err, &failure) {
+					result.Stage = failure.Stage
+					result.HTTPStatus = failure.HTTPStatus
+					result.AppleCode = failure.AppleCode
+					result.AppleHint = failure.Hint
+				}
+				return result
+			}
+			return control.Result{OK: true, Stage: "itunes-onboard-completed", Message: "美区 iTunes Store 账单地址与无付款方式已核验开通", StoreOnboarding: info}
+		}
+
 		if action == "gift-prepare" || action == "gift-redeem" {
 			redeemer, ok := active.(giftCardRedeemer)
 			if !ok {

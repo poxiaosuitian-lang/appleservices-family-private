@@ -350,3 +350,15 @@ func TestOversizedResultProducesOnlySafeFailure(t *testing.T) {
 		t.Fatal("unsafe oversized response")
 	}
 }
+
+func TestDirectTransportPreservesAppleRootAcrossClone(t *testing.T) {
+	directTransport()
+	transport, ok := http.DefaultTransport.(*http.Transport)
+	if !ok || transport == nil || transport.Proxy != nil || transport.DialTLSContext == nil {
+		t.Fatal("direct transport was not configured with custom TLS dialer")
+	}
+	cloned := transport.Clone()
+	if cloned.DialTLSContext == nil {
+		t.Fatal("cloned transport lost custom Apple Root CA TLS dialer")
+	}
+}
