@@ -27,6 +27,7 @@ import (
 	"github.com/Laky-64/appleservices/internal/apppassword"
 	"github.com/Laky-64/appleservices/internal/backgroundexec"
 	"github.com/Laky-64/appleservices/internal/control"
+	"github.com/Laky-64/appleservices/internal/itunesstatus"
 	"github.com/Laky-64/appleservices/internal/mailsetup"
 	"github.com/Laky-64/appleservices/nativeadi"
 )
@@ -88,6 +89,7 @@ type view struct {
 	SecurityQuestions            *icloud.SecurityQuestionsStatus `json:"security_questions,omitempty"`
 	AppPassword                  *apppassword.Status             `json:"app_password,omitempty"`
 	PrimaryMail                  *mailsetup.State                `json:"primary_mail,omitempty"`
+	ITunesStore                  *itunesstatus.State             `json:"itunes_store,omitempty"`
 	GiftCardAvailable            bool                            `json:"gift_card_available"`
 	PurchasePreparationAvailable bool                            `json:"purchase_preparation_available"`
 	StoreSessionReady            *bool                           `json:"store_session_ready,omitempty"`
@@ -247,6 +249,7 @@ func (s *Server) addAccount(ctx context.Context, creds credentials) (control.Res
 		s.accountsMu.Unlock()
 		return control.Result{Message: "无法建立新账号的邮箱任务"}, ""
 	}
+	_ = itunesstatus.Queue(dir, entry.AppleID)
 	entries = append(entries, entry)
 	if err := saveRegistry(s.config.Dir, entries); err != nil {
 		s.accountsMu.Unlock()
@@ -466,7 +469,7 @@ func (s *Server) callFor(ctx context.Context, dir, path string, body any, result
 	request.Header.Set("Content-Type", "application/json")
 	timeout := 95 * time.Second
 	if action, ok := body.(control.Action); ok {
-		if action.Action == "family-add-self" || action.Action == "hme-server-web-recover" || action.Action == "hme-server-login-device" || action.Action == "hme-server-login" || action.Action == "hme-server-sync" || strings.HasPrefix(action.Action, "app-password-") || action.Action == "gift-prepare" || action.Action == "gift-redeem" || action.Action == "itunes-onboard-us" || action.Action == "storage-skill-auth-file" || action.Action == "storage-skill-auth-local" || action.Action == "storage-purchase-prepare-us" {
+		if action.Action == "family-add-self" || action.Action == "hme-server-web-recover" || action.Action == "hme-server-login-device" || action.Action == "hme-server-login" || action.Action == "hme-server-sync" || strings.HasPrefix(action.Action, "app-password-") || action.Action == "gift-prepare" || action.Action == "gift-redeem" || action.Action == "itunes-check-us" || action.Action == "itunes-onboard-us" || action.Action == "storage-skill-auth-file" || action.Action == "storage-skill-auth-local" || action.Action == "storage-purchase-prepare-us" {
 			timeout = 3*time.Minute + 5*time.Second
 		} else if strings.HasPrefix(action.Action, "hme-") || strings.HasPrefix(action.Action, "mail-") {
 			timeout = 2*time.Minute + 5*time.Second
@@ -931,6 +934,7 @@ func (s *Server) snapshotFor(ctx context.Context, id string) view {
 		result.Selected = account.ID
 		result.LoginAccount = account.AppleID
 		result.PrimaryMail, _ = mailsetup.Load(account.Dir, account.AppleID)
+		result.ITunesStore, _ = itunesstatus.Load(account.Dir, account.AppleID)
 		result.AppPassword, _ = apppassword.Load(account.Dir, account.AppleID)
 		result.SecurityQuestions = readSecurityQuestionsStatus(account)
 		result.ICloudActivated = acceptedCheckpointReady(account.Dir, account.AppleID)

@@ -195,3 +195,20 @@ func TestOnboardUSStoreValidationAndSecurityGuards(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckUSStoreOnboardingStatus(t *testing.T) {
+	readyInfo, err := parseUSAccountSummaryStatus([]byte(onboardingSummaryFixture), "owner@example.test")
+	if err != nil || !readyInfo.Ready || readyInfo.State != "completed" || readyInfo.CountryRegion != "United States" || readyInfo.PaymentType != "None" || readyInfo.PostalCode != "77845" {
+		t.Fatalf("expected ready summary, got %+v err=%v", readyInfo, err)
+	}
+	missingPhone := strings.ReplaceAll(onboardingSummaryFixture, " (979) 8451234", "")
+	missingInfo, err := parseUSAccountSummaryStatus([]byte(missingPhone), "owner@example.test")
+	if err != nil || missingInfo.Ready || missingInfo.State != "missing" {
+		t.Fatalf("expected missing when billing phone absent, got %+v err=%v", missingInfo, err)
+	}
+	wizardHTML := `<html><body><h1>Welcome to the App Store</h1></body></html>`
+	wizardInfo, err := parseUSAccountSummaryStatus([]byte(wizardHTML), "owner@example.test")
+	if err != nil || wizardInfo.Ready || wizardInfo.State != "missing" {
+		t.Fatalf("expected missing on signupWizard page, got %+v err=%v", wizardInfo, err)
+	}
+}

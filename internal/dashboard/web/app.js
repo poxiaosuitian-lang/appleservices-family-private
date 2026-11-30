@@ -809,6 +809,18 @@ function render(view) {
   $('primaryMailEnsure').disabled = busy || !online || !view.control_ready || mailWorking;
   $('primaryMailEnsure').hidden = mail?.phase === 'ready' || !!mail?.submitted;
   $('primaryMailEnsure').textContent = mail?.auto_create ? '继续检查并创建' : '检查并创建邮箱';
+  const itunes = view.itunes_store, itunesReady = !!itunes?.onboarded || itunes?.phase === 'ready', itunesWorking = itunes?.phase === 'checking' && online && Date.now() - Date.parse(itunes?.updated_at || '') < 120000;
+  const itunesBadge = $('itunesStoreBadge');
+  if (itunesBadge) {
+    itunesBadge.textContent = itunesReady ? '已开通' : itunesWorking ? '开通中…' : '未开通';
+    itunesBadge.classList.toggle('ready', itunesReady);
+    itunesBadge.classList.toggle('pending', !itunesReady && itunesWorking);
+  }
+  if ($('itunesStoreCheck')) $('itunesStoreCheck').disabled = busy || !online || !view.control_ready || itunesWorking;
+  if ($('itunesStoreOnboard')) {
+    $('itunesStoreOnboard').hidden = itunesReady;
+    $('itunesStoreOnboard').disabled = busy || !online || !view.control_ready || itunesWorking;
+  }
   renderSecurityQuestions(view, online && view.control_ready && !mailWorking);
   const sessionCard = $('sessionCard');
   if (sessionCard) {
@@ -1252,6 +1264,8 @@ $('renewButton').addEventListener('click', () => action('validate-account'));
 $('storageButton').addEventListener('click', () => action('storage-info'));
 $('primaryMailCheck').addEventListener('click', () => action('mail-check'));
 $('primaryMailEnsure').addEventListener('click', () => action('mail-ensure'));
+$('itunesStoreCheck')?.addEventListener('click', () => action('itunes-check-us'));
+$('itunesStoreOnboard')?.addEventListener('click', () => action('itunes-onboard-us'));
 $('appPasswordEnsure').addEventListener('click', () => {
   if (!$('appPasswordEnsure').disabled && current?.selected === selectedAccount) action('app-password-ensure');
 });

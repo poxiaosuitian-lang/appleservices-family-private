@@ -18,6 +18,8 @@ const storeOnboardingUserAgent = "AppStore/3.0 (Macintosh; OS X 15.4.1; 24E263)"
 
 var (
 	usZip5Pattern      = regexp.MustCompile(`^\d{5}(?:-\d{4})?$`)
+	usZipInlinePattern = regexp.MustCompile(`\b(\d{5})(?:-\d{4})?\b`)
+	usPhoneInSummary   = regexp.MustCompile(`\(\d{3}\)\s*\d{7}|\b\d{3}-\d{3}-\d{4}\b`)
 	usAreaCodePattern  = regexp.MustCompile(`^\d{3}$`)
 	usPhoneNumPattern  = regexp.MustCompile(`^\d{7}$`)
 	storePodHostRegexp = regexp.MustCompile(`^p(\d{1,5})-buy\.itunes\.apple\.com$`)
@@ -206,6 +208,79 @@ func (s *StoreCommerceSession) onboardingRequest(ctx context.Context, method, en
 		}
 		return data, currentURL, nil
 	}
+}
+
+// CheckUSStoreOnboarding reads the account's MZFinance accountSummary page
+// without mutating any billing information and reports whether US iTunes Store
+// onboarding is already complete.
+func (s *StoreCommerceSession) CheckUSStoreOnboarding(ctx context.Context) (*StoreOnboardingInfo, error) {
+	if s == nil || s.identity == nil || s.client == nil || !s.MatchesAccount(s.identity.DSID) || s.identity.GUID == "" {
+		return nil, onboardingFailure("session")
+	}
+	host := "buy.itunes.apple.com"
+	if s.identity.Pod != "" {
+		if _, err := strconv.ParseUint(s.identity.Pod, 10, 16); err != nil {
+			return nil, onboardingFailure("pod")
+		}
+		host = "p" + s.identity.Pod + "-buy.itunes.apple.com"
+	}
+	summaryEndpoint := "https://" + host + "/WebObjects/MZFinance.woa/wa/accountSummary?guid=" + url.QueryEscape(s.identity.GUID)
+	summaryHTML, finalURL, err := s.onboardingRequest(ctx, http.MethodGet, summaryEndpoint, "", nil)
+	if err != nil {
+		return nil, err
+	}
+	if finalURL != nil && strings.Contains(strings.ToLower(finalURL.Path), "signupwizard") {
+		return &StoreOnboardingInfo{Ready: false, State: "missing"}, nil
+	}
+	return parseUSAccountSummaryStatus(summaryHTML, s.frameworkEmail)
+}
+
+func parseUSAccountSummaryStatus(data []byte, expectedEmail string) (*StoreOnboardingInfo, error) {
+	doc, err := html.Parse(bytes.NewReader(data))
+	if err != nil {
+		return nil, onboardingFailure("summary-page")
+	}
+	text := onboardingNodeText(doc)
+	lower := strings.ToLower(text)
+	if strings.Contains(lower, "welcome to the app store") || strings.Contains(lower, "not yet been used with the itunes store") {
+		return &StoreOnboardingInfo{Ready: false, State: "missing"}, nil
+	}
+	if !strings.Contains(lower, "account settings") {
+		return &StoreOnboardingInfo{Ready: false, State: "missing"}, nil
+	}
+	if expectedEmail != "" {
+		emails := regexp.MustCompile(`[A-Za-z0-9.!#$%&'*+/=?^_`+"`"+`{|}~-]+@[A-Za-z0-9.-]+`).FindAllString(text, -1)
+		matched := false
+		for _, candidate := range emails {
+			cleaned := strings.TrimRight(candidate, ".")
+			if strings.EqualFold(cleaned, expectedEmail) {
+				matched = true
+			} else if !strings.HasSuffix(strings.ToLower(cleaned), "@apple.com") {
+				return nil, onboardingFailure("summary-account-mismatch")
+			}
+		}
+		if !matched {
+			return nil, onboardingFailure("summary-account-binding")
+		}
+	}
+	info := &StoreOnboardingInfo{State: "missing"}
+	if strings.Contains(lower, "united states") {
+		info.CountryRegion = "United States"
+	}
+	if strings.Contains(lower, "no credit card on file") || strings.Contains(lower, "payment type: none") {
+		info.PaymentType = "None"
+	} else if strings.Contains(lower, "payment type:") {
+		info.PaymentType = "OnFile"
+	}
+	if m := usZipInlinePattern.FindStringSubmatch(text); len(m) == 2 {
+		info.PostalCode = m[1]
+	}
+	hasPhone := usPhoneInSummary.MatchString(text)
+	if info.CountryRegion == "United States" && info.PaymentType != "" && info.PostalCode != "" && hasPhone {
+		info.Ready = true
+		info.State = "completed"
+	}
+	return info, nil
 }
 
 // OnboardUSStore configures the account's US iTunes Store / App Store payment

@@ -2920,6 +2920,20 @@ input[readonly] {
   border-color: var(--amber-border);
 }
 
+.subtle-tag.ready {
+  color: var(--green-text, #15803d);
+  background: var(--green-soft, rgba(22, 163, 74, 0.12));
+  border-color: var(--green-border, rgba(22, 163, 74, 0.28));
+}
+
+.itunes-store-bar .card-title-row {
+  margin-bottom: 0;
+}
+
+.itunes-store-bar .button-row {
+  margin-top: 0;
+}
+
 /* ==========================================================================
    Anchored Footer & macOS Sheet Dialogs
    ========================================================================== */

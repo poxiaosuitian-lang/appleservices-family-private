@@ -26,6 +26,7 @@ import (
 	"github.com/Laky-64/appleservices/internal/circle"
 	"github.com/Laky-64/appleservices/internal/control"
 	"github.com/Laky-64/appleservices/internal/hmesync"
+	"github.com/Laky-64/appleservices/internal/itunesstatus"
 	"github.com/Laky-64/appleservices/internal/mailsetup"
 	"github.com/Laky-64/appleservices/nativeadi"
 )
@@ -771,6 +772,7 @@ func run() (runErr error) {
 	}
 	autoHMEForward := make(chan struct{}, 1)
 	autoAppPassword := make(chan struct{}, 1)
+	autoITunes := make(chan struct{}, 1)
 	performAction := func(actionCtx context.Context, action, visibleRequestID, commandCode, commandLabel, commandNote string, answers []icloud.SecurityQuestionAnswer, birthday string) control.Result {
 		if deviceManagementExpired {
 			switch action {
@@ -942,7 +944,18 @@ func run() (runErr error) {
 				return control.Result{Message: "无法初始化 iCloud 邮箱客户端", Stage: "primary-mail"}
 			}
 			mailClient.SetSecurityQuestionsProvider(securityAnswers)
-			return primaryMailAction(actionCtx, *dir, appleID, password, generateCode, action == "mail-check", mailClient)
+			res := primaryMailAction(actionCtx, *dir, appleID, password, generateCode, action == "mail-check", mailClient)
+			if action == "mail-ensure" {
+				if mailTask, err := mailsetup.Load(*dir, appleID); err == nil && mailTask.Phase == "ready" {
+					if itTask, err := itunesstatus.Load(*dir, appleID); err == nil && itTask.AutoOnboard && !itTask.Onboarded && itTask.Phase != "ready" {
+						select {
+						case autoITunes <- struct{}{}:
+						default:
+						}
+					}
+				}
+			}
+			return res
 		}
 		defer func() {
 			if panel != nil {
@@ -1227,62 +1240,12 @@ func run() (runErr error) {
 			return control.Result{OK: true, Message: "实时验证码已在同一 Store 会话中通过；未提交购买", StoreAuthentication: info}
 		}
 
-		if action == "itunes-onboard-us" {
-			onboarder, ok := active.(interface {
-				OnboardUSStore(context.Context, icloud.USStoreBillingAddress, func() (string, error)) (*icloud.StoreOnboardingInfo, error)
-			})
+		if action == "itunes-check-us" || action == "itunes-onboard-us" {
+			onboarder, ok := active.(usStoreOnboarder)
 			if !ok {
 				return control.Result{Message: "请重新连接账号加载美区 iTunes 开通协议", Stage: "worker-upgrade-required"}
 			}
-			queryCtx, done := context.WithTimeout(actionCtx, 170*time.Second)
-			defer done()
-			addr := icloud.DefaultUSStoreBillingAddress()
-			if strings.TrimSpace(commandNote) != "" {
-				var custom icloud.USStoreBillingAddress
-				if json.Unmarshal([]byte(commandNote), &custom) != nil {
-					return control.Result{Stage: "itunes-onboard-address-input", Message: "美区账单地址参数格式无效"}
-				}
-				if custom.FirstName != "" {
-					addr.FirstName = custom.FirstName
-				}
-				if custom.LastName != "" {
-					addr.LastName = custom.LastName
-				}
-				if custom.Street1 != "" {
-					addr.Street1 = custom.Street1
-				}
-				if custom.Street2 != "" {
-					addr.Street2 = custom.Street2
-				}
-				if custom.City != "" {
-					addr.City = custom.City
-				}
-				if custom.State != "" {
-					addr.State = custom.State
-				}
-				if custom.PostalCode != "" {
-					addr.PostalCode = custom.PostalCode
-				}
-				if custom.PhoneAreaCode != "" {
-					addr.PhoneAreaCode = custom.PhoneAreaCode
-				}
-				if custom.PhoneNumber != "" {
-					addr.PhoneNumber = custom.PhoneNumber
-				}
-			}
-			info, err := onboarder.OnboardUSStore(queryCtx, addr, func() (string, error) { return generateCode(queryCtx) })
-			if err != nil {
-				result := control.Result{Stage: "itunes-onboard-failed", Message: "美区 iTunes Store 开通未完成"}
-				var failure *icloud.StorageError
-				if errors.As(err, &failure) {
-					result.Stage = failure.Stage
-					result.HTTPStatus = failure.HTTPStatus
-					result.AppleCode = failure.AppleCode
-					result.AppleHint = failure.Hint
-				}
-				return result
-			}
-			return control.Result{OK: true, Stage: "itunes-onboard-completed", Message: "美区 iTunes Store 账单地址与无付款方式已核验开通", StoreOnboarding: info}
+			return itunesOnboardingAction(actionCtx, *dir, appleID, commandNote, action == "itunes-check-us", onboarder, func() (string, error) { return generateCode(actionCtx) })
 		}
 
 		if action == "gift-prepare" || action == "gift-redeem" {
@@ -1761,6 +1724,13 @@ func run() (runErr error) {
 		timer := time.NewTimer(time.Second)
 		defer timer.Stop()
 		autoMail = timer.C
+	} else if !*listenOnly {
+		if itTask, err := itunesstatus.Load(*dir, appleID); err == nil && itTask.AutoOnboard && !itTask.Onboarded && itTask.Phase == "pending" {
+			select {
+			case autoITunes <- struct{}{}:
+			default:
+			}
+		}
 	}
 	// Reuse encrypted records; otherwise provision once after a paid-account
 	// login. The task's durable marker prevents replay after ambiguous creation.
@@ -1779,6 +1749,10 @@ func run() (runErr error) {
 			autoMail = nil // once per successful connection; no polling/retry loop
 			if task, err := mailsetup.Load(*dir, appleID); err == nil && task.Phase != "ready" {
 				performAction(ctx, "mail-ensure", "", "", "", "", nil, "")
+			}
+		case <-autoITunes:
+			if itTask, err := itunesstatus.Load(*dir, appleID); err == nil && itTask.AutoOnboard && !itTask.Onboarded && itTask.Phase != "ready" {
+				performAction(ctx, "itunes-onboard-us", "", "", "", "", nil, "")
 			}
 		case <-ctx.Done():
 			if errors.Is(ctx.Err(), context.Canceled) || (*listenFor > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
