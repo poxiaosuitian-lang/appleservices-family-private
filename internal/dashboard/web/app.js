@@ -1864,23 +1864,24 @@ $('serverRecoveryEnabled').addEventListener('change', async () => {
   finally { syncConfigLock(false); }
 });
 
-let globalProxyState = { enabled: false, configured: false, summary: '未配置（走本机默认网络 / Clash）' };
+let globalProxyState = { enabled: false, configured: false, active_count: 0, summary: '未配置（走本机默认网络 / Clash）' };
 function renderGlobalProxy(info) {
-  globalProxyState = info || { enabled: false, configured: false, summary: '未配置（走本机默认网络 / Clash）' };
+  globalProxyState = info || { enabled: false, configured: false, active_count: 0, summary: '未配置（走本机默认网络 / Clash）' };
   const btn = $('proxyToggleButton');
   const label = $('proxyToggleText');
   if (btn && label) {
     const active = !!globalProxyState.enabled && !!globalProxyState.configured;
     btn.classList.toggle('active', active);
     if (active) {
-      label.textContent = '全局代理 · ' + (globalProxyState.host || '已开启');
-      btn.title = '当前已开启全局代理：' + (globalProxyState.summary || '') + '（点击修改或关闭）';
+      const suffix = globalProxyState.active_count > 0 ? ` (${globalProxyState.active_count}个开通中)` : '';
+      label.textContent = '新号代理 · ' + (globalProxyState.host || '已开启') + suffix;
+      btn.title = '新号自动代理已开启：' + (globalProxyState.summary || '') + '（仅对添加的新账号生效，开完美区 iTunes 自动切回本机 Clash）';
     } else if (globalProxyState.configured) {
-      label.textContent = '全局代理 · 已关闭';
+      label.textContent = '新号代理 · 已关闭';
       btn.title = '已保存代理（' + (globalProxyState.summary || '') + '），当前已关闭并走本机 Clash（点击开启）';
     } else {
-      label.textContent = '全局代理 · 已关闭';
-      btn.title = '未配置全局代理，当前走本机默认网络 / Clash（点击配置）';
+      label.textContent = '新号代理 · 已关闭';
+      btn.title = '未配置新号代理，所有账号走本机默认网络 / Clash（点击配置）';
     }
   }
   const hint = $('proxySavedHint');

@@ -262,6 +262,9 @@ func (s *Server) addAccount(ctx context.Context, creds credentials) (control.Res
 		return control.Result{Message: "无法建立新账号的邮箱任务"}, ""
 	}
 	_ = itunesstatus.Queue(dir, entry.AppleID)
+	if s.effectiveGlobalProxy() != "" {
+		_ = markOnboardingProxy(dir)
+	}
 	entries = append(entries, entry)
 	if err := saveRegistry(s.config.Dir, entries); err != nil {
 		s.accountsMu.Unlock()
@@ -648,7 +651,7 @@ func (s *Server) refreshPoolFamilyMembers(ctx context.Context, helper string, or
 			var err error
 			if acceptedCheckpointReady(account.Dir, account.AppleID) {
 				readCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-				family, err = runFamilyStatusWithProxy(readCtx, helper, account, false, s.effectiveGlobalProxy())
+				family, err = runFamilyStatusWithProxy(readCtx, helper, account, false, s.effectiveProxyForDir(account.Dir, account.AppleID))
 				cancel()
 			} else {
 				err = errors.New("checkpoint unavailable")
@@ -721,7 +724,7 @@ func (s *Server) resolveFamilyOrganizer(ctx context.Context, helper string, curr
 			defer wait.Done()
 			readCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
-			family, err := runFamilyStatusWithProxy(readCtx, helper, account, false, s.effectiveGlobalProxy())
+			family, err := runFamilyStatusWithProxy(readCtx, helper, account, false, s.effectiveProxyForDir(account.Dir, account.AppleID))
 			if err == nil {
 				if family.Organizer {
 					family.OrganizerAccount, family.OrganizerName = account.ID, account.Name
@@ -773,7 +776,7 @@ func (s *Server) familyAction(ctx context.Context, account *Account, joinStorage
 	}
 	actionCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	family, err := runFamilyStatusWithProxy(actionCtx, helper, account, joinStorage, s.effectiveGlobalProxy())
+	family, err := runFamilyStatusWithProxy(actionCtx, helper, account, joinStorage, s.effectiveProxyForDir(account.Dir, account.AppleID))
 	if err != nil {
 		return control.Result{Message: err.Error(), Stage: "family-action"}
 	}
@@ -857,7 +860,7 @@ func (s *Server) removeFamilyMember(ctx context.Context, organizer *Account, tar
 	defer cancel()
 	command := exec.CommandContext(actionCtx, helper, "-dir", organizer.Dir, "-remove-pool-member-dir", target.Dir, "-safe-json")
 	backgroundexec.Configure(command)
-	command.Env = withGlobalProxyEnv(os.Environ(), s.effectiveGlobalProxy())
+	command.Env = withGlobalProxyEnv(os.Environ(), s.effectiveProxyForDir(organizer.Dir, organizer.AppleID))
 	var output bytes.Buffer
 	command.Stdout = &output
 	command.Stderr = &output
@@ -872,7 +875,7 @@ func (s *Server) removeFamilyMember(ctx context.Context, organizer *Account, tar
 	_, organizerCacheErr := writeFamilyCache(organizer, organizerFamily)
 
 	targetCtx, targetCancel := context.WithTimeout(actionCtx, 35*time.Second)
-	targetFamily, targetErr := runFamilyStatusWithProxy(targetCtx, helper, target, false, s.effectiveGlobalProxy())
+	targetFamily, targetErr := runFamilyStatusWithProxy(targetCtx, helper, target, false, s.effectiveProxyForDir(target.Dir, target.AppleID))
 	targetCancel()
 	if targetErr != nil {
 		targetHash := accountBindingHash(target.AppleID)
@@ -934,7 +937,7 @@ func (s *Server) disbandFamily(ctx context.Context, organizer *Account) control.
 	defer cancel()
 	command := exec.CommandContext(actionCtx, helper, "-dir", organizer.Dir, "-disband-family", "-safe-json")
 	backgroundexec.Configure(command)
-	command.Env = withGlobalProxyEnv(os.Environ(), s.effectiveGlobalProxy())
+	command.Env = withGlobalProxyEnv(os.Environ(), s.effectiveProxyForDir(organizer.Dir, organizer.AppleID))
 	var output bytes.Buffer
 	command.Stdout = &output
 	command.Stderr = &output
@@ -943,7 +946,7 @@ func (s *Server) disbandFamily(ctx context.Context, organizer *Account) control.
 		// Apple may have removed unlocked members before rejecting a locked member.
 		// Refresh organizer and detached members so the dashboard cache reflects truth.
 		refreshCtx, refreshCancel := context.WithTimeout(context.Background(), 35*time.Second)
-		latest, latestErr := runFamilyStatusWithProxy(refreshCtx, helper, organizer, false, s.effectiveGlobalProxy())
+		latest, latestErr := runFamilyStatusWithProxy(refreshCtx, helper, organizer, false, s.effectiveProxyForDir(organizer.Dir, organizer.AppleID))
 		refreshCancel()
 		if latestErr == nil && latest != nil {
 			if latest.Organizer {
@@ -980,7 +983,7 @@ func (s *Server) disbandFamily(ctx context.Context, organizer *Account) control.
 			continue
 		}
 		memberCtx, memberCancel := context.WithTimeout(context.Background(), 25*time.Second)
-		memberFamily, memberErr := runFamilyStatusWithProxy(memberCtx, helper, candidate, false, s.effectiveGlobalProxy())
+		memberFamily, memberErr := runFamilyStatusWithProxy(memberCtx, helper, candidate, false, s.effectiveProxyForDir(candidate.Dir, candidate.AppleID))
 		memberCancel()
 		if memberErr == nil && memberFamily != nil {
 			if _, err := writeFamilyCache(candidate, memberFamily); err != nil {
@@ -1251,7 +1254,7 @@ func (s *Server) startInModeInternal(ctx context.Context, dir string, creds cred
 	if !resume || creds.Password != "" {
 		command.Env = append(command.Env, "APPLESERVICES_PASSWORD="+creds.Password)
 	}
-	if proxyURL := s.effectiveGlobalProxy(); proxyURL != "" {
+	if proxyURL := s.effectiveProxyForDir(dir, strings.TrimSpace(creds.AppleID)); proxyURL != "" {
 		command.Env = append(command.Env, "APPLESERVICES_SOCKS_PROXY="+proxyURL)
 	}
 	command.Stdout, command.Stderr = output, diagnostic

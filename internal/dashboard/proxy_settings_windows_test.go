@@ -93,7 +93,25 @@ func TestGlobalProxySettingsLifecycle(t *testing.T) {
 		t.Fatalf("unexpected public proxy state: %+v", pub)
 	}
 
-	// 4. Disable without re-sending proxy URL: preserves saved config, turns effective proxy off.
+	// 4. Verify scoping: existing account dir without marker does NOT use proxy;
+	// new account dir with onboarding marker DOES use proxy until cleared.
+	existingDir := t.TempDir()
+	newDir := t.TempDir()
+	if got := srv.effectiveProxyForDir(existingDir, "old@example.com"); got != "" {
+		t.Fatalf("existing account should not use onboarding proxy, got %q", got)
+	}
+	if err := markOnboardingProxy(newDir); err != nil {
+		t.Fatalf("markOnboardingProxy: %v", err)
+	}
+	if got := srv.effectiveProxyForDir(newDir, "new@example.com"); got == "" {
+		t.Fatalf("new onboarding account should use proxy")
+	}
+	clearOnboardingProxy(newDir)
+	if got := srv.effectiveProxyForDir(newDir, "new@example.com"); got != "" {
+		t.Fatalf("cleared onboarding account should return to direct, got %q", got)
+	}
+
+	// 5. Disable without re-sending proxy URL: preserves saved config, turns effective proxy off.
 	rec = doReq("POST", "/api/proxy", map[string]any{"enabled": false})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /api/proxy disable status=%d body=%s", rec.Code, rec.Body.String())

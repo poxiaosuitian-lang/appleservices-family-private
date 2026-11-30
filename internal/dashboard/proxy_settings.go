@@ -16,10 +16,14 @@ import (
 
 	"github.com/Laky-64/appleservices/gsa"
 	"github.com/Laky-64/appleservices/internal/control"
+	"github.com/Laky-64/appleservices/internal/itunesstatus"
 	xproxy "golang.org/x/net/proxy"
 )
 
-const globalProxyFileName = "global-proxy.dpapi"
+const (
+	globalProxyFileName   = "global-proxy.dpapi"
+	onboardingProxyMarker = "onboarding-proxy.json"
+)
 
 type globalProxyConfig struct {
 	Version int    `json:"version"`
@@ -34,6 +38,7 @@ type globalProxyPublic struct {
 	Host          string `json:"host,omitempty"`
 	Username      string `json:"username,omitempty"`
 	PasswordSaved bool   `json:"password_saved"`
+	ActiveCount   int    `json:"active_count"`
 	Summary       string `json:"summary"`
 }
 
@@ -155,6 +160,62 @@ func (s *Server) effectiveGlobalProxy() string {
 	return parsed.String()
 }
 
+func markOnboardingProxy(dir string) error {
+	payload, _ := json.Marshal(map[string]any{
+		"active":     true,
+		"created_at": time.Now().UTC().Format(time.RFC3339),
+	})
+	return os.WriteFile(filepath.Join(dir, onboardingProxyMarker), payload, 0600)
+}
+
+func clearOnboardingProxy(dir string) {
+	_ = os.Remove(filepath.Join(dir, onboardingProxyMarker))
+}
+
+func hasOnboardingProxy(dir, appleID string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(dir, onboardingProxyMarker)); err != nil {
+		return false
+	}
+	if strings.TrimSpace(appleID) != "" {
+		if st, err := itunesstatus.Load(dir, appleID); err == nil && st != nil && st.Onboarded {
+			clearOnboardingProxy(dir)
+			return false
+		}
+	}
+	return true
+}
+
+// effectiveProxyForDir returns the global proxy URL ONLY if the global proxy
+// feature is enabled AND this specific account directory is still in its
+// new-account onboarding phase (before US iTunes Store onboarding completes).
+// Existing accounts always return "" so they stay on local Clash / direct.
+func (s *Server) effectiveProxyForDir(dir, appleID string) string {
+	proxyURL := s.effectiveGlobalProxy()
+	if proxyURL == "" {
+		return ""
+	}
+	if !hasOnboardingProxy(dir, appleID) {
+		return ""
+	}
+	return proxyURL
+}
+
+func (s *Server) activeOnboardingProxyCount() int {
+	s.accountsMu.Lock()
+	accounts := append([]*Account(nil), s.accounts...)
+	s.accountsMu.Unlock()
+	count := 0
+	for _, account := range accounts {
+		if account != nil && hasOnboardingProxy(account.Dir, account.AppleID) {
+			count++
+		}
+	}
+	return count
+}
+
 func withGlobalProxyEnv(baseEnv []string, proxyURL string) []string {
 	result := make([]string, 0, len(baseEnv)+1)
 	for _, entry := range baseEnv {
@@ -170,6 +231,8 @@ func withGlobalProxyEnv(baseEnv []string, proxyURL string) []string {
 	return result
 }
 
+// broadcastGlobalProxy only updates running accounts that are currently in the
+// new-account onboarding phase. Existing accounts are never touched.
 func (s *Server) broadcastGlobalProxy(ctx context.Context, proxyURL string) int {
 	s.accountsMu.Lock()
 	accounts := append([]*Account(nil), s.accounts...)
@@ -177,6 +240,9 @@ func (s *Server) broadcastGlobalProxy(ctx context.Context, proxyURL string) int 
 	updated := 0
 	for _, account := range accounts {
 		if account == nil || !s.accountStatus(account).Running {
+			continue
+		}
+		if !hasOnboardingProxy(account.Dir, account.AppleID) {
 			continue
 		}
 		callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -203,7 +269,11 @@ func (s *Server) serveGlobalProxy(w http.ResponseWriter, r *http.Request) {
 			json.NewEncoder(w).Encode(map[string]any{"message": err.Error()})
 			return
 		}
-		json.NewEncoder(w).Encode(publicFromGlobalProxy(cfg))
+		pub := publicFromGlobalProxy(cfg)
+		if pub.Enabled && pub.Configured {
+			pub.ActiveCount = s.activeOnboardingProxyCount()
+		}
+		json.NewEncoder(w).Encode(pub)
 		return
 	}
 
@@ -228,7 +298,7 @@ func (s *Server) serveGlobalProxy(w http.ResponseWriter, r *http.Request) {
 		updated := s.broadcastGlobalProxy(r.Context(), "")
 		json.NewEncoder(w).Encode(map[string]any{
 			"ok":              true,
-			"message":         "已清除全局代理配置，已切回本机网络 / Clash",
+			"message":         "已清除新号代理配置，新添加账号将走本机网络 / Clash",
 			"proxy":           publicFromGlobalProxy(globalProxyConfig{Version: 1}),
 			"workers_updated": updated,
 		})
@@ -265,7 +335,7 @@ func (s *Server) serveGlobalProxy(w http.ResponseWriter, r *http.Request) {
 	if cfg.Enabled && strings.TrimSpace(cfg.RawURL) == "" {
 		s.proxyMu.Unlock()
 		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]any{"message": "请先填写代理地址后再开启全局代理"})
+		json.NewEncoder(w).Encode(map[string]any{"message": "请先填写代理地址后再开启新号自动代理"})
 		return
 	}
 
@@ -279,16 +349,17 @@ func (s *Server) serveGlobalProxy(w http.ResponseWriter, r *http.Request) {
 	effective := ""
 	if cfg.Enabled {
 		effective = cfg.RawURL
+		pub.ActiveCount = s.activeOnboardingProxyCount()
 	}
 	s.proxyMu.Unlock()
 
 	updated := s.broadcastGlobalProxy(r.Context(), effective)
-	msg := "已关闭全局代理，切回本机默认网络 / Clash"
+	msg := "已关闭新号自动代理，所有账号走本机默认网络 / Clash"
 	if cfg.Enabled {
-		msg = fmt.Sprintf("已开启全局代理（%s）", pub.Summary)
+		msg = fmt.Sprintf("已开启新号自动代理（%s）：添加新号时自动生效，美区 iTunes 开通后自动切回本机", pub.Summary)
 	}
 	if updated > 0 {
-		msg += fmt.Sprintf("，已实时同步 %d 个运行中的账号", updated)
+		msg += fmt.Sprintf("；已同步 %d 个开通中的新号", updated)
 	}
 	json.NewEncoder(w).Encode(map[string]any{
 		"ok":              true,

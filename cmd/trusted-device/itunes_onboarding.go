@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -19,6 +20,26 @@ type usStoreOnboarder interface {
 }
 
 var resolveUSOnboardingAddress = icloud.FetchAddrToolUSBillingAddress
+
+const onboardingProxyMarkerFile = "onboarding-proxy.json"
+
+// clearOnboardingProxyAfterITunes ends the new-account onboarding proxy phase
+// as soon as US iTunes Store is confirmed ready, switching this worker back to
+// direct / local Clash routing immediately.
+func clearOnboardingProxyAfterITunes(dir string) bool {
+	markerPath := filepath.Join(dir, onboardingProxyMarkerFile)
+	hadMarker := false
+	if _, err := os.Stat(markerPath); err == nil {
+		hadMarker = true
+		_ = os.Remove(markerPath)
+	}
+	hadEnv := strings.TrimSpace(os.Getenv("APPLESERVICES_SOCKS_PROXY")) != ""
+	if hadMarker || hadEnv {
+		_ = os.Unsetenv("APPLESERVICES_SOCKS_PROXY")
+		return true
+	}
+	return false
+}
 
 func itunesOnboardingAction(ctx context.Context, dir, appleID, customJSON string, checkOnly bool, client usStoreOnboarder, code func() (string, error)) control.Result {
 	state, err := itunesstatus.Load(dir, appleID)
@@ -53,7 +74,11 @@ func itunesOnboardingAction(ctx context.Context, dir, appleID, customJSON string
 		state.PaymentType = info.PaymentType
 		state.Message = "已开通"
 		_ = state.Save(dir)
-		return control.Result{OK: true, Stage: "itunes-onboard-completed", Message: "美区 iTunes Store 已开通", StoreOnboarding: info}
+		msg := "美区 iTunes Store 已开通"
+		if clearOnboardingProxyAfterITunes(dir) {
+			msg += "，已自动切回本机网络 / Clash"
+		}
+		return control.Result{OK: true, Stage: "itunes-onboard-completed", Message: msg, StoreOnboarding: info}
 	}
 	if checkOnly {
 		state.Onboarded = false
@@ -133,7 +158,11 @@ func itunesOnboardingAction(ctx context.Context, dir, appleID, customJSON string
 	}
 	state.Message = "已开通"
 	_ = state.Save(dir)
-	return control.Result{OK: true, Stage: "itunes-onboard-completed", Message: "美区 iTunes Store 账单地址与无付款方式已核验开通", StoreOnboarding: info}
+	msg := "美区 iTunes Store 账单地址与无付款方式已核验开通"
+	if clearOnboardingProxyAfterITunes(dir) {
+		msg += "，已自动切回本机网络 / Clash"
+	}
+	return control.Result{OK: true, Stage: "itunes-onboard-completed", Message: msg, StoreOnboarding: info}
 }
 
 func itunesOnboardingErrorResult(message string, err error) control.Result {
