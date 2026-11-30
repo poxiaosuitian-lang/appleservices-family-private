@@ -3517,3 +3517,72 @@ body.ui-ready .lower-grid {
 .payment-help.payment-help-single {
   grid-template-columns: minmax(0, 1fr);
 }
+
+.proxy-pill {
+  height: 32px;
+  padding: 0 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-solid);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+
+.proxy-pill:hover {
+  color: var(--text);
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
+}
+
+.proxy-pill-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--quiet);
+  flex: 0 0 7px;
+}
+
+.proxy-pill.active {
+  color: var(--green-text, #157347);
+  background: var(--green-soft, rgba(40, 199, 111, 0.12));
+  border-color: var(--green-border, rgba(40, 199, 111, 0.35));
+}
+
+.proxy-pill.active .proxy-pill-dot {
+  background: var(--green-bright, #28c76f);
+  box-shadow: 0 0 0 3px rgba(40, 199, 111, 0.18);
+}
+
+.proxy-test-result {
+  margin: 2px 0 0;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm, 8px);
+  font-size: 12.5px;
+  line-height: 1.45;
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
+.proxy-test-result.ok {
+  background: var(--green-soft, rgba(40, 199, 111, 0.12));
+  color: var(--green-text, #157347);
+}
+
+.proxy-test-result.error {
+  background: var(--red-soft, rgba(255, 59, 48, 0.1));
+  color: var(--red-text, #d70015);
+}
+
+.proxy-dialog-actions {
+  margin-top: 6px;
+  justify-content: flex-end;
+}

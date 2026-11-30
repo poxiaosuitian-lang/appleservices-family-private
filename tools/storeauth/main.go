@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/majd/ipatool/v2/pkg/appstore"
 	storehttp "github.com/majd/ipatool/v2/pkg/http"
 	"github.com/majd/ipatool/v2/pkg/util/operatingsystem"
+	"golang.org/x/net/proxy"
 )
 
 const appleRootCAPEM = `-----BEGIN CERTIFICATE-----
@@ -91,6 +93,27 @@ func runMain(args []string, input io.Reader, output io.Writer) (status int) {
 	return runLogin(wire, newLoginClient)
 }
 
+func parseStoreAuthProxy(raw string) *url.URL {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if !strings.Contains(trimmed, "://") {
+		parts := strings.SplitN(trimmed, ":", 4)
+		if len(parts) == 2 {
+			trimmed = "socks5://" + net.JoinHostPort(parts[0], parts[1])
+		} else if len(parts) == 4 && parts[2] != "" {
+			u := &url.URL{Scheme: "socks5", User: url.UserPassword(parts[2], parts[3]), Host: net.JoinHostPort(parts[0], parts[1])}
+			return u
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Hostname() == "" || u.Port() == "" {
+		return nil
+	}
+	return u
+}
+
 func directTransport() {
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
@@ -106,13 +129,39 @@ func directTransport() {
 	pool.AppendCertsFromPEM([]byte(appleRootCAPEM))
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	transport.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, _, _ := net.SplitHostPort(addr)
-		dialer := &tls.Dialer{
-			NetDialer: &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second},
-			Config:    &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool, ServerName: host},
+	baseDialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	proxyURL := parseStoreAuthProxy(os.Getenv("APPLESERVICES_SOCKS_PROXY"))
+	if proxyURL != nil && (proxyURL.Scheme == "http" || proxyURL.Scheme == "https") {
+		transport.Proxy = http.ProxyURL(proxyURL)
+		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool}
+	} else {
+		transport.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, _, _ := net.SplitHostPort(addr)
+			tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool, ServerName: host}
+			if proxyURL != nil && (proxyURL.Scheme == "socks5" || proxyURL.Scheme == "socks5h") {
+				pd, err := proxy.FromURL(proxyURL, baseDialer)
+				if err != nil {
+					return nil, err
+				}
+				var rawConn net.Conn
+				if cd, ok := pd.(proxy.ContextDialer); ok {
+					rawConn, err = cd.DialContext(ctx, network, addr)
+				} else {
+					rawConn, err = pd.Dial(network, addr)
+				}
+				if err != nil {
+					return nil, err
+				}
+				tlsConn := tls.Client(rawConn, tlsCfg)
+				if err := tlsConn.HandshakeContext(ctx); err != nil {
+					rawConn.Close()
+					return nil, err
+				}
+				return tlsConn, nil
+			}
+			dialer := &tls.Dialer{NetDialer: baseDialer, Config: tlsCfg}
+			return dialer.DialContext(ctx, network, addr)
 		}
-		return dialer.DialContext(ctx, network, addr)
 	}
 	http.DefaultTransport = transport
 }

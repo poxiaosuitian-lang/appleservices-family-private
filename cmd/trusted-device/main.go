@@ -775,6 +775,14 @@ func run() (runErr error) {
 	autoAppPassword := make(chan struct{}, 1)
 	autoITunes := make(chan struct{}, 1)
 	performAction := func(actionCtx context.Context, action, visibleRequestID, commandCode, commandLabel, commandNote string, answers []icloud.SecurityQuestionAnswer, birthday string) control.Result {
+		if action == "proxy-reload" {
+			if strings.TrimSpace(commandNote) == "" {
+				_ = os.Unsetenv("APPLESERVICES_SOCKS_PROXY")
+			} else {
+				_ = os.Setenv("APPLESERVICES_SOCKS_PROXY", strings.TrimSpace(commandNote))
+			}
+			return control.Result{OK: true, Message: "代理配置已热更新"}
+		}
 		if deviceManagementExpired {
 			switch action {
 			case "code", "allow", "deny", "submit-pairing":

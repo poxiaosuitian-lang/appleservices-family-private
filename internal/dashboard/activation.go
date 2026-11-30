@@ -85,10 +85,14 @@ func filteredActivationEnv(appleID string) []string {
 }
 
 func runActivationCommand(ctx context.Context, root, appleID, executable string, args ...string) ([]byte, error) {
-	return runActivationCommandWithPassword(ctx, root, appleID, "", executable, args...)
+	return runActivationCommandWithPasswordAndProxy(ctx, root, appleID, "", "", executable, args...)
 }
 
 func runActivationCommandWithPassword(ctx context.Context, root, appleID, password, executable string, args ...string) ([]byte, error) {
+	return runActivationCommandWithPasswordAndProxy(ctx, root, appleID, password, "", executable, args...)
+}
+
+func runActivationCommandWithPasswordAndProxy(ctx context.Context, root, appleID, password, proxyURL, executable string, args ...string) ([]byte, error) {
 	command := exec.CommandContext(ctx, executable, args...)
 	configureProcess(command)
 	command.Dir = root
@@ -96,12 +100,23 @@ func runActivationCommandWithPassword(ctx context.Context, root, appleID, passwo
 	if password != "" {
 		env = append(env, "APPLESERVICES_PASSWORD="+password)
 	}
+	if strings.TrimSpace(proxyURL) != "" {
+		env = append(env, "APPLESERVICES_SOCKS_PROXY="+strings.TrimSpace(proxyURL))
+	}
 	command.Env = env
 	output, err := command.CombinedOutput()
 	if len(output) > 256<<10 {
 		return nil, errors.New("激活组件返回内容过大")
 	}
 	return output, err
+}
+
+func (s *Server) runActivationCmd(ctx context.Context, root, appleID, executable string, args ...string) ([]byte, error) {
+	return runActivationCommandWithPasswordAndProxy(ctx, root, appleID, "", s.effectiveGlobalProxy(), executable, args...)
+}
+
+func (s *Server) runActivationCmdWithPassword(ctx context.Context, root, appleID, password, executable string, args ...string) ([]byte, error) {
+	return runActivationCommandWithPasswordAndProxy(ctx, root, appleID, password, s.effectiveGlobalProxy(), executable, args...)
 }
 
 func copyActivationTree(source, destination string) error {
@@ -227,14 +242,14 @@ func (s *Server) activationPlan(ctx context.Context, account *Account, runDir, p
 	helper := filepath.Join(filepath.Dir(s.config.Worker), "accountsetupcheck.exe")
 	resumePath := filepath.Join(account.Dir, "session.json")
 	dump := filepath.Join(runDir, "setup.html")
-	output, err := runActivationCommand(ctx, root, account.AppleID, helper,
+	output, err := s.runActivationCmd(ctx, root, account.AppleID, helper,
 		"-dir", account.Dir, "-resume", resumePath, "-dump", dump)
 	if err != nil {
 		if isActivationUnauthorized(output) {
 			if password != "" {
 				refreshed := filepath.Join(runDir, "gsa-refreshed.json")
 				refreshDump := filepath.Join(runDir, "setup-refreshed.html")
-				refreshedOut, refreshErr := runActivationCommandWithPassword(ctx, root, account.AppleID, password, helper,
+				refreshedOut, refreshErr := s.runActivationCmdWithPassword(ctx, root, account.AppleID, password, helper,
 					"-dir", account.Dir, "-checkpoint", refreshed, "-dump", refreshDump)
 				if refreshErr == nil {
 					plan, planErr := parseActivationPlan(refreshedOut)
@@ -331,7 +346,7 @@ func (s *Server) acceptActivationTerms(ctx context.Context, root string, account
 	}
 	helper := filepath.Join(filepath.Dir(s.config.Worker), "accountsetupcheck.exe")
 	termsDump := filepath.Join(workDir, "terms.html")
-	_, _ = runActivationCommand(ctx, root, account.AppleID, helper,
+	_, _ = s.runActivationCmd(ctx, root, account.AppleID, helper,
 		"-dir", account.Dir, "-resume", resumePath, "-accept-terms", "-expected-terms", approvedTuple, "-dump", termsDump)
 	return readTermsReceipt(termsDump + ".update.json")
 }
@@ -346,7 +361,7 @@ func (s *Server) generateActivationNAC(ctx context.Context, root string, account
 		return "", errors.New("无法准备 Mac NAC 运行时")
 	}
 	validation := filepath.Join(workDir, "nac-validation.bin")
-	nacOutput, nacErr := runActivationCommand(ctx, root, account.AppleID, s.config.Python,
+	nacOutput, nacErr := s.runActivationCmd(ctx, root, account.AppleID, s.config.Python,
 		filepath.Join(root, "tools", "mac-nac-check.py"), "--profile", filepath.Join(account.Dir, "native-adi", "hw_info.plist"),
 		"--runtime", runtimeCopy, "--encrypt-dll", filepath.Join(root, ".cache", "activation-source-review", "mac-io-encrypt.dll"),
 		"--validation-out", validation, "--synthetic-missing-board-fields", "--transport", filepath.Join(filepath.Dir(s.config.Worker), "nacexchange.exe"))
@@ -370,11 +385,11 @@ func (s *Server) submitActivationDelegate(ctx context.Context, root string, acco
 		return append(args, "-nac-validation", validationPath, "-dump", filepath.Join(workDir, dumpName), "-icloud-checkpoint", outCheckpoint)
 	}
 	checkpoint := filepath.Join(workDir, "icloud-accepted.json")
-	output, err := runActivationCommand(ctx, root, account.AppleID, helper, buildArgs([]string{"-resume", resumePath}, "delegate.plist", checkpoint)...)
+	output, err := s.runActivationCmd(ctx, root, account.AppleID, helper, buildArgs([]string{"-resume", resumePath}, "delegate.plist", checkpoint)...)
 	if !activationDelegateSucceeded(output, err) && isActivationDelegateUnauthorized(output) && password != "" {
 		refreshedGSA := filepath.Join(workDir, "gsa-delegate-refreshed.json")
 		refreshedCheckpoint := filepath.Join(workDir, "icloud-accepted-refreshed.json")
-		retryOutput, retryErr := runActivationCommandWithPassword(ctx, root, account.AppleID, password, helper,
+		retryOutput, retryErr := s.runActivationCmdWithPassword(ctx, root, account.AppleID, password, helper,
 			buildArgs([]string{"-checkpoint", refreshedGSA}, "delegate-refreshed.plist", refreshedCheckpoint)...)
 		if activationDelegateSucceeded(retryOutput, retryErr) || isActivationTermsUpdateRequired(retryOutput) {
 			_ = replaceGSACheckpoint(refreshedGSA, filepath.Join(account.Dir, "session.json"), account.AppleID)

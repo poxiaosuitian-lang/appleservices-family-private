@@ -82,9 +82,9 @@ async function api(path, data, { signal, account } = {}) {
     signal
   });
   if (!response.ok) {
-    if ((path === 'sync-profiles' || path === 'sync-recovery') && response.status === 400) {
+    if ((path === 'sync-profiles' || path === 'sync-recovery' || path === 'proxy' || path === 'proxy/test') && response.status === 400) {
       const error = await response.json();
-      throw new Error(error.message || '服务器配置操作失败');
+      throw new Error(error.message || '操作失败，请检查输入');
     }
     throw new Error(response.status === 403 ? '请刷新面板后重试' : '操作未完成，请稍后重试');
   }
@@ -1863,3 +1863,120 @@ $('serverRecoveryEnabled').addEventListener('change', async () => {
   } catch (error) { $('serverRecoveryEnabled').checked = !enabled; syncFeedback(error.message, true); }
   finally { syncConfigLock(false); }
 });
+
+let globalProxyState = { enabled: false, configured: false, summary: '未配置（走本机默认网络 / Clash）' };
+function renderGlobalProxy(info) {
+  globalProxyState = info || { enabled: false, configured: false, summary: '未配置（走本机默认网络 / Clash）' };
+  const btn = $('proxyToggleButton');
+  const label = $('proxyToggleText');
+  if (btn && label) {
+    const active = !!globalProxyState.enabled && !!globalProxyState.configured;
+    btn.classList.toggle('active', active);
+    if (active) {
+      label.textContent = '全局代理 · ' + (globalProxyState.host || '已开启');
+      btn.title = '当前已开启全局代理：' + (globalProxyState.summary || '') + '（点击修改或关闭）';
+    } else if (globalProxyState.configured) {
+      label.textContent = '全局代理 · 已关闭';
+      btn.title = '已保存代理（' + (globalProxyState.summary || '') + '），当前已关闭并走本机 Clash（点击开启）';
+    } else {
+      label.textContent = '全局代理 · 已关闭';
+      btn.title = '未配置全局代理，当前走本机默认网络 / Clash（点击配置）';
+    }
+  }
+  const hint = $('proxySavedHint');
+  if (hint) {
+    if (globalProxyState.configured) {
+      const authNote = globalProxyState.password_saved ? '（认证信息已 DPAPI 加密保存，留空输入框则沿用当前代理）' : '（留空输入框则沿用当前代理）';
+      hint.textContent = '已保存：' + (globalProxyState.summary || '') + ' ' + authNote;
+    } else {
+      hint.textContent = '支持 1024proxy 复制格式（hostname:port:username:password）以及 socks5://、http://。';
+    }
+  }
+  const clearBtn = $('proxyClearButton');
+  if (clearBtn) clearBtn.disabled = !globalProxyState.configured;
+}
+function setProxyTestMessage(message, kind = '') {
+  const el = $('proxyTestResult');
+  if (!el) return;
+  el.textContent = message || '';
+  el.hidden = !message;
+  el.classList.toggle('ok', kind === 'ok');
+  el.classList.toggle('error', kind === 'error');
+}
+function setProxyDialogBusy(locked) {
+  ['proxyEnabled', 'proxyInput', 'proxyTestButton', 'proxyClearButton', 'proxySaveButton'].forEach(id => {
+    const el = $(id);
+    if (el) el.disabled = locked || (id === 'proxyClearButton' && !globalProxyState.configured);
+  });
+}
+async function loadGlobalProxy() {
+  try {
+    const info = await api('proxy', undefined, { account: '' });
+    renderGlobalProxy(info);
+  } catch {}
+}
+$('proxyToggleButton')?.addEventListener('click', async () => {
+  await loadGlobalProxy();
+  $('proxyEnabled').checked = !!globalProxyState.enabled;
+  $('proxyInput').value = '';
+  setProxyTestMessage('');
+  $('proxyDialog').showModal();
+});
+$('proxyClose')?.addEventListener('click', () => $('proxyDialog').close());
+$('proxyTestButton')?.addEventListener('click', async () => {
+  const raw = $('proxyInput').value.trim();
+  if (!raw && !globalProxyState.configured) {
+    setProxyTestMessage('请先填写代理地址后再测试连通性', 'error');
+    return;
+  }
+  setProxyDialogBusy(true);
+  setProxyTestMessage('正在通过代理检测出口 IP（最多 12 秒）…');
+  try {
+    const res = await api('proxy/test', { proxy: raw }, { account: '' });
+    setProxyTestMessage(res.message || (res.ok ? '代理连通成功' : '代理连接失败'), res.ok ? 'ok' : 'error');
+  } catch (error) {
+    setProxyTestMessage(error.message || '代理测试失败', 'error');
+  } finally {
+    setProxyDialogBusy(false);
+  }
+});
+$('proxyClearButton')?.addEventListener('click', async () => {
+  setProxyDialogBusy(true);
+  setProxyTestMessage('');
+  try {
+    const res = await api('proxy', { clear: true }, { account: '' });
+    renderGlobalProxy(res.proxy);
+    $('proxyEnabled').checked = false;
+    $('proxyInput').value = '';
+    notice(res.message || '已清除全局代理配置');
+    activity(res.message || '已清除全局代理配置');
+  } catch (error) {
+    setProxyTestMessage(error.message || '清除失败', 'error');
+  } finally {
+    setProxyDialogBusy(false);
+  }
+});
+$('proxyForm')?.addEventListener('submit', async event => {
+  event.preventDefault();
+  const enabled = $('proxyEnabled').checked;
+  const raw = $('proxyInput').value.trim();
+  if (enabled && !raw && !globalProxyState.configured) {
+    setProxyTestMessage('请先填写代理地址后再开启全局代理', 'error');
+    return;
+  }
+  setProxyDialogBusy(true);
+  setProxyTestMessage('');
+  try {
+    const res = await api('proxy', { enabled, proxy: raw }, { account: '' });
+    renderGlobalProxy(res.proxy);
+    $('proxyInput').value = '';
+    $('proxyDialog').close();
+    notice(res.message || (enabled ? '全局代理已开启' : '全局代理已关闭'));
+    activity(res.message || (enabled ? '全局代理已开启' : '全局代理已关闭'));
+  } catch (error) {
+    setProxyTestMessage(error.message || '保存代理配置失败', 'error');
+  } finally {
+    setProxyDialogBusy(false);
+  }
+});
+loadGlobalProxy();

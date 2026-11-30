@@ -5,10 +5,14 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	_ "embed"
+	"errors"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/net/proxy"
 )
@@ -39,28 +43,123 @@ func AppleRootTransport() http.RoundTripper {
 //go:embed apple_root_ca_g3.pem
 var AppleRootCAG3PEM string
 
-// applySOCKS5Proxy routes this transport through a SOCKS5 proxy named by
-// APPLESERVICES_SOCKS_PROXY. Apple throttles the verification-code page by
-// egress address, and Go's environment proxy support covers HTTP proxies only,
-// so a SOCKS5 listener needs its own dialer.
-func applySOCKS5Proxy(transport *http.Transport) {
-	raw := strings.TrimSpace(os.Getenv("APPLESERVICES_SOCKS_PROXY"))
-	if raw == "" {
-		return
+// ParseProxyURL parses user-supplied proxy strings into a canonical URL.
+// Supported forms:
+//   - socks5://[user:pass@]host:port or socks5h://[user:pass@]host:port
+//   - http://[user:pass@]host:port or https://[user:pass@]host:port
+//   - host:port:username:password (1024proxy / residential proxy list format)
+//   - host:port (defaults to socks5://host:port)
+func ParseProxyURL(raw string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
 	}
-	dialer, err := proxy.SOCKS5("tcp", raw, nil, proxy.Direct)
-	if err != nil {
-		return
+	if strings.ContainsAny(trimmed, "\r\n\t ") {
+		return nil, errors.New("代理地址不能包含空白或换行")
 	}
-	transport.Proxy = nil
-	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if cd, ok := dialer.(interface {
-			DialContext(context.Context, string, string) (net.Conn, error)
-		}); ok {
-			return cd.DialContext(ctx, network, addr)
+	if !strings.Contains(trimmed, "://") {
+		parts := strings.SplitN(trimmed, ":", 4)
+		switch len(parts) {
+		case 2:
+			u := &url.URL{Scheme: "socks5", Host: net.JoinHostPort(parts[0], parts[1])}
+			if err := validateProxyURL(u); err != nil {
+				return nil, err
+			}
+			return u, nil
+		case 4:
+			if parts[2] == "" {
+				return nil, errors.New("代理用户名不能为空")
+			}
+			u := &url.URL{
+				Scheme: "socks5",
+				User:   url.UserPassword(parts[2], parts[3]),
+				Host:   net.JoinHostPort(parts[0], parts[1]),
+			}
+			if err := validateProxyURL(u); err != nil {
+				return nil, err
+			}
+			return u, nil
+		default:
+			return nil, errors.New("代理格式无效，请使用 socks5://账号:密码@主机:端口 或 主机:端口:账号:密码")
 		}
-		return dialer.Dial(network, addr)
 	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return nil, errors.New("代理地址格式无效")
+	}
+	if err := validateProxyURL(u); err != nil {
+		return nil, err
+	}
+	return u, nil
+}
+
+func validateProxyURL(u *url.URL) error {
+	if u == nil {
+		return errors.New("代理地址不能为空")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "socks5", "socks5h", "http", "https":
+		u.Scheme = scheme
+	default:
+		return errors.New("仅支持 socks5、socks5h、http、https 代理协议")
+	}
+	host := strings.TrimSpace(u.Hostname())
+	portStr := strings.TrimSpace(u.Port())
+	if host == "" || portStr == "" {
+		return errors.New("代理地址必须包含主机名和端口")
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return errors.New("代理端口必须在 1 到 65535 之间")
+	}
+	u.Path, u.RawPath, u.RawQuery, u.Fragment = "", "", "", ""
+	return nil
+}
+
+// ApplyGlobalProxy configures transport to dynamically obey the process's
+// APPLESERVICES_SOCKS_PROXY setting (with SOCKS5 authentication and remote DNS
+// resolution, or HTTP/HTTPS proxy). Clearing APPLESERVICES_SOCKS_PROXY reverts
+// immediately to direct/system routing without recreating the transport.
+func ApplyGlobalProxy(transport *http.Transport) {
+	if transport == nil {
+		return
+	}
+	baseDialer := &net.Dialer{Timeout: 25 * time.Second, KeepAlive: 30 * time.Second}
+	transport.Proxy = func(req *http.Request) (*url.URL, error) {
+		raw := strings.TrimSpace(os.Getenv("APPLESERVICES_SOCKS_PROXY"))
+		if raw == "" {
+			return http.ProxyFromEnvironment(req)
+		}
+		u, err := ParseProxyURL(raw)
+		if err != nil || u == nil {
+			return nil, nil
+		}
+		if u.Scheme == "http" || u.Scheme == "https" {
+			return u, nil
+		}
+		return nil, nil
+	}
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		raw := strings.TrimSpace(os.Getenv("APPLESERVICES_SOCKS_PROXY"))
+		if raw != "" {
+			if u, err := ParseProxyURL(raw); err == nil && u != nil && (u.Scheme == "socks5" || u.Scheme == "socks5h") {
+				dialer, err := proxy.FromURL(u, baseDialer)
+				if err != nil {
+					return nil, err
+				}
+				if cd, ok := dialer.(proxy.ContextDialer); ok {
+					return cd.DialContext(ctx, network, addr)
+				}
+				return dialer.Dial(network, addr)
+			}
+		}
+		return baseDialer.DialContext(ctx, network, addr)
+	}
+}
+
+func applySOCKS5Proxy(transport *http.Transport) {
+	ApplyGlobalProxy(transport)
 }
 
 const AppleRootCAPEM = `-----BEGIN CERTIFICATE-----

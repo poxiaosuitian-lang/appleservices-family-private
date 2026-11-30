@@ -56,6 +56,7 @@ type Server struct {
 	accountsMu     sync.Mutex
 	syncProfilesMu sync.Mutex
 	syncActionMu   sync.Mutex
+	proxyMu        sync.Mutex
 	recoveryStatus sync.Map
 	// registryNote reports why the account list could not be loaded, so a
 	// failure is surfaced instead of silently presenting an empty list.
@@ -527,13 +528,17 @@ func parseFamilyStatus(output string) (*control.FamilyInfo, error) {
 }
 
 func runFamilyStatus(ctx context.Context, helper string, account *Account, joinStorage bool) (*control.FamilyInfo, error) {
+	return runFamilyStatusWithProxy(ctx, helper, account, joinStorage, "")
+}
+
+func runFamilyStatusWithProxy(ctx context.Context, helper string, account *Account, joinStorage bool, proxyURL string) (*control.FamilyInfo, error) {
 	args := []string{"-dir", account.Dir, "-safe-json"}
 	if joinStorage {
 		args = append(args, "-join-shared-storage")
 	}
 	command := exec.CommandContext(ctx, helper, args...)
 	backgroundexec.Configure(command)
-	command.Env = os.Environ()
+	command.Env = withGlobalProxyEnv(os.Environ(), proxyURL)
 	var output bytes.Buffer
 	command.Stdout = &output
 	command.Stderr = &output
@@ -643,7 +648,7 @@ func (s *Server) refreshPoolFamilyMembers(ctx context.Context, helper string, or
 			var err error
 			if acceptedCheckpointReady(account.Dir, account.AppleID) {
 				readCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-				family, err = runFamilyStatus(readCtx, helper, account, false)
+				family, err = runFamilyStatusWithProxy(readCtx, helper, account, false, s.effectiveGlobalProxy())
 				cancel()
 			} else {
 				err = errors.New("checkpoint unavailable")
@@ -716,7 +721,7 @@ func (s *Server) resolveFamilyOrganizer(ctx context.Context, helper string, curr
 			defer wait.Done()
 			readCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
-			family, err := runFamilyStatus(readCtx, helper, account, false)
+			family, err := runFamilyStatusWithProxy(readCtx, helper, account, false, s.effectiveGlobalProxy())
 			if err == nil {
 				if family.Organizer {
 					family.OrganizerAccount, family.OrganizerName = account.ID, account.Name
@@ -768,7 +773,7 @@ func (s *Server) familyAction(ctx context.Context, account *Account, joinStorage
 	}
 	actionCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	family, err := runFamilyStatus(actionCtx, helper, account, joinStorage)
+	family, err := runFamilyStatusWithProxy(actionCtx, helper, account, joinStorage, s.effectiveGlobalProxy())
 	if err != nil {
 		return control.Result{Message: err.Error(), Stage: "family-action"}
 	}
@@ -852,7 +857,7 @@ func (s *Server) removeFamilyMember(ctx context.Context, organizer *Account, tar
 	defer cancel()
 	command := exec.CommandContext(actionCtx, helper, "-dir", organizer.Dir, "-remove-pool-member-dir", target.Dir, "-safe-json")
 	backgroundexec.Configure(command)
-	command.Env = os.Environ()
+	command.Env = withGlobalProxyEnv(os.Environ(), s.effectiveGlobalProxy())
 	var output bytes.Buffer
 	command.Stdout = &output
 	command.Stderr = &output
@@ -867,7 +872,7 @@ func (s *Server) removeFamilyMember(ctx context.Context, organizer *Account, tar
 	_, organizerCacheErr := writeFamilyCache(organizer, organizerFamily)
 
 	targetCtx, targetCancel := context.WithTimeout(actionCtx, 35*time.Second)
-	targetFamily, targetErr := runFamilyStatus(targetCtx, helper, target, false)
+	targetFamily, targetErr := runFamilyStatusWithProxy(targetCtx, helper, target, false, s.effectiveGlobalProxy())
 	targetCancel()
 	if targetErr != nil {
 		targetHash := accountBindingHash(target.AppleID)
@@ -929,7 +934,7 @@ func (s *Server) disbandFamily(ctx context.Context, organizer *Account) control.
 	defer cancel()
 	command := exec.CommandContext(actionCtx, helper, "-dir", organizer.Dir, "-disband-family", "-safe-json")
 	backgroundexec.Configure(command)
-	command.Env = os.Environ()
+	command.Env = withGlobalProxyEnv(os.Environ(), s.effectiveGlobalProxy())
 	var output bytes.Buffer
 	command.Stdout = &output
 	command.Stderr = &output
@@ -938,7 +943,7 @@ func (s *Server) disbandFamily(ctx context.Context, organizer *Account) control.
 		// Apple may have removed unlocked members before rejecting a locked member.
 		// Refresh organizer and detached members so the dashboard cache reflects truth.
 		refreshCtx, refreshCancel := context.WithTimeout(context.Background(), 35*time.Second)
-		latest, latestErr := runFamilyStatus(refreshCtx, helper, organizer, false)
+		latest, latestErr := runFamilyStatusWithProxy(refreshCtx, helper, organizer, false, s.effectiveGlobalProxy())
 		refreshCancel()
 		if latestErr == nil && latest != nil {
 			if latest.Organizer {
@@ -975,7 +980,7 @@ func (s *Server) disbandFamily(ctx context.Context, organizer *Account) control.
 			continue
 		}
 		memberCtx, memberCancel := context.WithTimeout(context.Background(), 25*time.Second)
-		memberFamily, memberErr := runFamilyStatus(memberCtx, helper, candidate, false)
+		memberFamily, memberErr := runFamilyStatusWithProxy(memberCtx, helper, candidate, false, s.effectiveGlobalProxy())
 		memberCancel()
 		if memberErr == nil && memberFamily != nil {
 			if _, err := writeFamilyCache(candidate, memberFamily); err != nil {
@@ -1238,13 +1243,16 @@ func (s *Server) startInModeInternal(ctx context.Context, dir string, creds cred
 	configureProcess(command)
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
-		if !strings.EqualFold(key, "APPLESERVICES_APPLEID") && !strings.EqualFold(key, "APPLESERVICES_PASSWORD") {
+		if !strings.EqualFold(key, "APPLESERVICES_APPLEID") && !strings.EqualFold(key, "APPLESERVICES_PASSWORD") && !strings.EqualFold(key, "APPLESERVICES_SOCKS_PROXY") {
 			command.Env = append(command.Env, entry)
 		}
 	}
 	command.Env = append(command.Env, "APPLESERVICES_APPLEID="+strings.TrimSpace(creds.AppleID))
 	if !resume || creds.Password != "" {
 		command.Env = append(command.Env, "APPLESERVICES_PASSWORD="+creds.Password)
+	}
+	if proxyURL := s.effectiveGlobalProxy(); proxyURL != "" {
+		command.Env = append(command.Env, "APPLESERVICES_SOCKS_PROXY="+proxyURL)
 	}
 	command.Stdout, command.Stderr = output, diagnostic
 	if command.Start() != nil {
@@ -1472,6 +1480,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		case r.URL.Path == "/api/sync-profiles" && (r.Method == "GET" || r.Method == "POST"):
 			s.serveSyncProfiles(w, r)
+			return
+		case r.URL.Path == "/api/proxy" && (r.Method == "GET" || r.Method == "POST"):
+			s.serveGlobalProxy(w, r)
+			return
+		case r.Method == "POST" && r.URL.Path == "/api/proxy/test":
+			s.serveGlobalProxyTest(w, r)
 			return
 		case r.Method == "POST" && r.URL.Path == "/api/start":
 			var creds credentials

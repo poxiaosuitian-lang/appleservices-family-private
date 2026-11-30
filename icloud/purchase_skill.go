@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Laky-64/appleservices/gsa"
 	"github.com/Laky-64/appleservices/internal/backgroundexec"
 	"github.com/Laky-64/appleservices/internal/sap"
 	"howett.net/plist"
@@ -104,6 +105,7 @@ func skillMatchedHTTPTransport() http.RoundTripper {
 		MinVersion:       tls.VersionTLS12,
 		CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384, tls.CurveP521},
 	}
+	gsa.ApplyGlobalProxy(transport)
 	return transport
 }
 

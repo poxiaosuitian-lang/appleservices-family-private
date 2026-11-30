@@ -114,6 +114,10 @@
       <p hidden>在一处管理设备身份、登录状态和验证码。</p>
     </div>
     <div class="header-actions">
+      <button class="proxy-pill" type="button" id="proxyToggleButton" title="点击配置或开关全局代理">
+        <span class="proxy-pill-dot" aria-hidden="true"></span>
+        <span id="proxyToggleText">全局代理 · 已关闭</span>
+      </button>
       <span class="local-badge" title="仅监听 127.0.0.1 本机环回地址">
         <span class="local-badge-dot"></span>
         127.0.0.1 本机面板
@@ -771,6 +775,30 @@
       <button class="button button-light" id="serverSyncSave" type="button">保存配置</button>
       <button class="button button-light" id="serverSyncDelete" type="button" disabled>删除配置</button>
       <button class="button button-primary" id="serverSyncSubmit" type="submit">确认同步</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="proxyDialog">
+  <form id="proxyForm" class="dialog-form" autocomplete="off">
+    <div class="dialog-top">
+      <h3>全局代理设置</h3>
+      <button class="dialog-close" id="proxyClose" type="button" aria-label="关闭">×</button>
+    </div>
+    <p class="cache-note">开启后，新登录、iCloud 激活、@icloud.com 邮箱、美区 iTunes 开通及家庭共享等所有 Apple 请求将走此代理；关闭后立即切回本机默认网络 / Clash。</p>
+    <div class="dialog-option-box">
+      <label class="remember-login">
+        <input id="proxyEnabled" type="checkbox">
+        <span>启用全局代理（立即对所有账号生效）</span>
+      </label>
+    </div>
+    <label for="proxyInput">代理地址</label>
+    <input id="proxyInput" type="text" autocomplete="off" spellcheck="false" maxlength="512" placeholder="host:port:user:pass 或 socks5://user:pass@host:port">
+    <p id="proxySavedHint" class="cache-note">支持 1024proxy 复制格式（hostname:port:username:password）以及 socks5://、http://。</p>
+    <p id="proxyTestResult" class="proxy-test-result" role="status" hidden></p>
+    <div class="button-row proxy-dialog-actions">
+      <button class="button button-light" id="proxyTestButton" type="button">测试连通性</button>
+      <button class="button button-light" id="proxyClearButton" type="button">清除配置</button>
+      <button class="button button-primary" id="proxySaveButton" type="submit">保存并生效</button>
     </div>
   </form>
 </dialog>

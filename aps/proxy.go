@@ -9,8 +9,11 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"strings"
 	"time"
 
+	"github.com/Laky-64/appleservices/gsa"
 	"golang.org/x/net/proxy"
 )
 
@@ -23,10 +26,19 @@ func (c *bufferedConnection) Read(data []byte) (int, error) { return c.reader.Re
 
 func dialCourier(ctx context.Context, address string) (net.Conn, error) {
 	dialer := &net.Dialer{Timeout: 20 * time.Second}
-	endpoint := &url.URL{Scheme: "https", Host: address}
-	proxyURL, err := http.ProxyFromEnvironment(&http.Request{URL: endpoint})
-	if err != nil {
-		return nil, err
+	var proxyURL *url.URL
+	var err error
+	if raw := strings.TrimSpace(os.Getenv("APPLESERVICES_SOCKS_PROXY")); raw != "" {
+		proxyURL, err = gsa.ParseProxyURL(raw)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		endpoint := &url.URL{Scheme: "https", Host: address}
+		proxyURL, err = http.ProxyFromEnvironment(&http.Request{URL: endpoint})
+		if err != nil {
+			return nil, err
+		}
 	}
 	if proxyURL == nil {
 		return dialer.DialContext(ctx, "tcp", address)
