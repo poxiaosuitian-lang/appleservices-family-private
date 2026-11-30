@@ -1052,6 +1052,17 @@ html[data-theme="dark"] .theme-button .icon-moon {
   background: var(--red-hover);
 }
 
+.button-danger-outline {
+  border-color: rgba(224, 45, 34, 0.36);
+  background: var(--surface-solid);
+  color: var(--red);
+}
+
+.button-danger-outline:not(:disabled):hover {
+  border-color: var(--red);
+  background: rgba(224, 45, 34, 0.08);
+}
+
 .quiet-button {
   min-height: 32px;
   padding: 0 10px;
@@ -2258,13 +2269,33 @@ input[readonly] {
   font-weight: 600;
 }
 
+.family-controls select,
+.family-remove-controls select {
+  width: 100%;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--surface-solid);
+  color: var(--text);
+  font-size: 12.5px;
+  outline: none;
+}
+
+.family-controls select:focus,
+.family-remove-controls select:focus {
+  border-color: var(--blue);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
 .family-remove-controls {
   margin-top: 10px;
-  padding: 12px 14px;
+  padding: 10px 14px;
   display: grid;
-  grid-template-columns: minmax(150px, 1fr) minmax(180px, 250px) auto;
+  grid-template-columns: minmax(120px, 1fr) minmax(180px, 240px) auto auto;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   background: var(--surface-subtle);

@@ -18,6 +18,8 @@ type usStoreOnboarder interface {
 	OnboardUSStore(context.Context, icloud.USStoreBillingAddress, func() (string, error)) (*icloud.StoreOnboardingInfo, error)
 }
 
+var resolveUSOnboardingAddress = icloud.FetchAddrToolUSBillingAddress
+
 func itunesOnboardingAction(ctx context.Context, dir, appleID, customJSON string, checkOnly bool, client usStoreOnboarder, code func() (string, error)) control.Result {
 	state, err := itunesstatus.Load(dir, appleID)
 	if err != nil {
@@ -65,7 +67,13 @@ func itunesOnboardingAction(ctx context.Context, dir, appleID, customJSON string
 		return control.Result{OK: true, Stage: "itunes-onboard-missing", Message: "美区 iTunes Store 未开通", StoreOnboarding: info}
 	}
 
-	addr := icloud.DefaultUSStoreBillingAddress()
+	addr, err := resolveUSOnboardingAddress(queryCtx)
+	if err != nil {
+		state.Phase = "blocked"
+		state.Message = "未开通"
+		_ = state.Save(dir)
+		return itunesOnboardingErrorResult("无法从 addrtool.com 生成美区账单地址", err)
+	}
 	if strings.TrimSpace(customJSON) != "" {
 		var custom icloud.USStoreBillingAddress
 		if json.Unmarshal([]byte(customJSON), &custom) != nil {
@@ -73,6 +81,11 @@ func itunesOnboardingAction(ctx context.Context, dir, appleID, customJSON string
 			state.Message = "未开通"
 			_ = state.Save(dir)
 			return control.Result{Stage: "itunes-onboard-address-input", Message: "美区账单地址参数格式无效"}
+		}
+		if custom.State != "" && custom.City == "" && custom.PostalCode == "" && custom.PhoneAreaCode == "" {
+			if stateAddr, stateErr := icloud.GenerateAddrToolUSBillingAddress(custom.State); stateErr == nil {
+				addr = stateAddr
+			}
 		}
 		if custom.FirstName != "" {
 			addr.FirstName = custom.FirstName

@@ -44,21 +44,37 @@ func TestITunesOnboardingActionSkipsWhenAlreadyReady(t *testing.T) {
 }
 
 func TestITunesOnboardingActionOnboardsWhenMissing(t *testing.T) {
-	dir := t.TempDir()
-	_ = itunesstatus.Queue(dir, "owner@example.test")
-	fake := &fakeUSStoreOnboarder{ready: false}
+	orig := resolveUSOnboardingAddress
+	resolveUSOnboardingAddress = func(context.Context) (icloud.USStoreBillingAddress, error) {
+		return icloud.GenerateAddrToolUSBillingAddress("")
+	}
+	defer func() { resolveUSOnboardingAddress = orig }()
 
-	checkRes := itunesOnboardingAction(context.Background(), dir, "owner@example.test", "", true, fake, nil)
-	if !checkRes.OK || checkRes.Stage != "itunes-onboard-missing" || fake.onboarded != 0 {
-		t.Fatalf("unexpected check-only result: %+v onboarded=%d", checkRes, fake.onboarded)
+	dirA := t.TempDir()
+	_ = itunesstatus.Queue(dirA, "owner@example.test")
+	fakeA := &fakeUSStoreOnboarder{ready: false}
+
+	checkRes := itunesOnboardingAction(context.Background(), dirA, "owner@example.test", "", true, fakeA, nil)
+	if !checkRes.OK || checkRes.Stage != "itunes-onboard-missing" || fakeA.onboarded != 0 {
+		t.Fatalf("unexpected check-only result: %+v onboarded=%d", checkRes, fakeA.onboarded)
 	}
 
-	res := itunesOnboardingAction(context.Background(), dir, "owner@example.test", "", false, fake, nil)
-	if !res.OK || fake.onboarded != 1 || fake.lastAddr.Street1 != "1818 Harvey Mitchell Pkwy S" || fake.lastAddr.PostalCode != "77845" {
-		t.Fatalf("unexpected onboard result: %+v addr=%+v", res, fake.lastAddr)
+	resA := itunesOnboardingAction(context.Background(), dirA, "owner@example.test", "", false, fakeA, nil)
+	if !resA.OK || fakeA.onboarded != 1 || fakeA.lastAddr.Street1 == "" || len(fakeA.lastAddr.PostalCode) != 5 || len(fakeA.lastAddr.PhoneAreaCode) != 3 || len(fakeA.lastAddr.PhoneNumber) != 7 {
+		t.Fatalf("unexpected onboard result A: %+v addr=%+v", resA, fakeA.lastAddr)
 	}
-	st, err := itunesstatus.Load(dir, "owner@example.test")
+	st, err := itunesstatus.Load(dirA, "owner@example.test")
 	if err != nil || !st.Onboarded || st.AutoOnboard || st.Phase != "ready" {
 		t.Fatalf("unexpected final persisted state: %+v err=%v", st, err)
+	}
+
+	dirB := t.TempDir()
+	fakeB := &fakeUSStoreOnboarder{ready: false}
+	resB := itunesOnboardingAction(context.Background(), dirB, "second@example.test", "", false, fakeB, nil)
+	if !resB.OK || fakeB.onboarded != 1 {
+		t.Fatalf("unexpected onboard result B: %+v", resB)
+	}
+	if fakeA.lastAddr.Street1 == fakeB.lastAddr.Street1 && fakeA.lastAddr.PhoneNumber == fakeB.lastAddr.PhoneNumber {
+		t.Fatalf("two separate accounts received identical US address and phone: %+v", fakeA.lastAddr)
 	}
 }

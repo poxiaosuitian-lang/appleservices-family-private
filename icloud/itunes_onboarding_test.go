@@ -59,6 +59,17 @@ const onboardingSummaryFixture = `<!DOCTYPE html>
 </body>
 </html>`
 
+func fixtureUSBillingAddress() USStoreBillingAddress {
+	return USStoreBillingAddress{
+		Street1:       "1818 Harvey Mitchell Pkwy S",
+		City:          "College Station",
+		State:         "TX",
+		PostalCode:    "77845",
+		PhoneAreaCode: "979",
+		PhoneNumber:   "8451234",
+	}
+}
+
 func TestOnboardUSStoreEndToEndAndPodPinning(t *testing.T) {
 	jar := mustCookieJar()
 	appleRoot, _ := url.Parse("https://auth.itunes.apple.com/")
@@ -152,7 +163,7 @@ func TestOnboardUSStoreEndToEndAndPodPinning(t *testing.T) {
 		}
 	})
 
-	addr := DefaultUSStoreBillingAddress()
+	addr := fixtureUSBillingAddress()
 	addr.State = "Texas"
 	info, err := s.OnboardUSStore(context.Background(), addr)
 	if err != nil {
@@ -170,7 +181,7 @@ func TestOnboardUSStoreEndToEndAndPodPinning(t *testing.T) {
 }
 
 func TestOnboardUSStoreValidationAndSecurityGuards(t *testing.T) {
-	base := DefaultUSStoreBillingAddress()
+	base := fixtureUSBillingAddress()
 	for _, invalid := range []USStoreBillingAddress{
 		func() USStoreBillingAddress { a := base; a.Street1 = ""; return a }(),
 		func() USStoreBillingAddress { a := base; a.City = ""; return a }(),

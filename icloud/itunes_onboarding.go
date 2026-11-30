@@ -55,16 +55,19 @@ type USStoreBillingAddress struct {
 	PhoneNumber   string `json:"phone_number"`
 }
 
-// DefaultUSStoreBillingAddress returns the default US billing address for
-// US iTunes Store onboarding.
+// DefaultUSStoreBillingAddress returns a freshly generated, non-shared US
+// billing address and phone number from https://addrtool.com/zh-cn/us-address.
 func DefaultUSStoreBillingAddress() USStoreBillingAddress {
+	if addr, err := GenerateAddrToolUSBillingAddress(""); err == nil {
+		return addr
+	}
 	return USStoreBillingAddress{
-		Street1:       "1818 Harvey Mitchell Pkwy S",
-		City:          "College Station",
-		State:         "TX",
-		PostalCode:    "77845",
-		PhoneAreaCode: "979",
-		PhoneNumber:   "8451234",
+		Street1:       "742 Evergreen Terrace",
+		City:          "Portland",
+		State:         "OR",
+		PostalCode:    "97201",
+		PhoneAreaCode: "503",
+		PhoneNumber:   "5550199",
 	}
 }
 
