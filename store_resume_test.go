@@ -1,12 +1,10 @@
 package appleservices
 
 import (
+	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"net"
-	"strings"
 	"testing"
 
 	"github.com/Laky-64/appleservices/icloud"
@@ -30,31 +28,34 @@ func (s *commerceCheckpointStore) SaveStoreSession(_, _ string, data []byte) err
 	return nil
 }
 
-func rejectedCommerceCheckpoint(t *testing.T) []byte {
+func syntheticAccountDevice(seed byte, serial string) *Device {
+	id := make([]byte, 16)
+	for i := range id {
+		id[i] = seed + byte(i+1)
+	}
+	return &Device{Identifier: id, SerialNumber: serial}
+}
+
+func rejectedCommerceCheckpoint(t *testing.T, device *Device) []byte {
 	t.Helper()
-	interfaces, err := net.Interfaces()
+	guid, mac, err := icloud.DeriveAccountStoreHardware(device.Identifier, device.SerialNumber)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, iface := range interfaces {
-		if len(iface.HardwareAddr) != 6 {
-			continue
-		}
-		data, _ := json.Marshal(map[string]any{
-			"version": 1, "type": "result", "ok": true, "email": "owner@example.test", "dsid": "1234",
-			"guid": strings.ToUpper(hex.EncodeToString(iface.HardwareAddr)), "reauthentication_required": true,
-			"state": []byte(`{"Identifier":"synthetic-machine-state"}`),
-		})
-		if _, err := icloud.RestoreFrameworkStore(data, "owner@example.test", "1234"); err == nil {
-			return data
-		}
+	data, _ := json.Marshal(map[string]any{
+		"version": 1, "type": "result", "ok": true, "email": "owner@example.test", "dsid": "1234",
+		"guid": guid, "reauthentication_required": true,
+		"state": []byte(`{"Identifier":"synthetic-machine-state"}`),
+	})
+	if _, err := icloud.RestoreFrameworkStoreWithHardware(data, "owner@example.test", "1234", mac); err != nil {
+		t.Fatal(err)
 	}
-	t.Skip("no usable physical Store identity on this test host")
-	return nil
+	return data
 }
 
 func TestRejectedStoreCheckpointSurvivesRestartWithoutTokenReuse(t *testing.T) {
-	store := &commerceCheckpointStore{data: rejectedCommerceCheckpoint(t)}
+	device := syntheticAccountDevice(1, "C02TEST00001")
+	store := &commerceCheckpointStore{memoryStore: memoryStore{device: device}, data: rejectedCommerceCheckpoint(t, device)}
 	l := &Login{store: store, creds: Credentials{AppleID: "owner@example.test"}, client: &Client{DSID: "1234"}}
 	ready, err := l.RestoreStorePurchaseSession(context.Background())
 	if err != nil || ready || l.StorePurchaseSessionReady() || !l.storeCommerce.NeedsReauthentication() ||
@@ -75,12 +76,51 @@ func TestRejectedStoreCheckpointSurvivesRestartWithoutTokenReuse(t *testing.T) {
 }
 
 func TestExplicitStoreRefreshDoesNotAcceptSavedSessionWithoutPassword(t *testing.T) {
-	store := &commerceCheckpointStore{data: rejectedCommerceCheckpoint(t)}
+	device := syntheticAccountDevice(1, "C02TEST00001")
+	store := &commerceCheckpointStore{memoryStore: memoryStore{device: device}, data: rejectedCommerceCheckpoint(t, device)}
 	l := &Login{store: store, creds: Credentials{AppleID: "owner@example.test"}, client: &Client{DSID: "1234"}}
 	_, _ = l.RestoreStorePurchaseSession(context.Background())
 	_, err := l.RefreshSkillStoragePurchaseSession(context.Background(), nil)
 	var failure *icloud.StorageError
 	if !errors.As(err, &failure) || failure.Stage != "purchase-store-reconnect-required" || store.loads != 1 || store.storeSaves != 1 || l.StorePurchaseSessionReady() {
 		t.Fatal("explicit refresh silently reused saved credentials")
+	}
+}
+
+func TestAccountStoreHardwareIsolationAcrossAccounts(t *testing.T) {
+	deviceA := syntheticAccountDevice(10, "C02ACCT0000A")
+	deviceB := syntheticAccountDevice(20, "C02ACCT0000B")
+	storeA := &commerceCheckpointStore{memoryStore: memoryStore{device: deviceA}, data: rejectedCommerceCheckpoint(t, deviceA)}
+	storeB := &commerceCheckpointStore{memoryStore: memoryStore{device: deviceB}, data: rejectedCommerceCheckpoint(t, deviceA)}
+
+	loginA := &Login{store: storeA, creds: Credentials{AppleID: "owner@example.test"}, client: &Client{DSID: "1234"}}
+	loginB := &Login{store: storeB, creds: Credentials{AppleID: "owner@example.test"}, client: &Client{DSID: "1234"}}
+
+	macA, err := loginA.accountStoreHardware()
+	if err != nil {
+		t.Fatal(err)
+	}
+	macB, err := loginB.accountStoreHardware()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(macA, macB) {
+		t.Fatalf("separate account devices shared Store MAC %x", macA)
+	}
+
+	// Account B must reject a checkpoint minted with Account A's MAC/GUID
+	// (including legacy shared host-NIC checkpoints) rather than reusing it.
+	ready, err := loginB.RestoreStorePurchaseSession(context.Background())
+	if err != nil || ready || loginB.storeCommerce != nil {
+		t.Fatal("account restored a checkpoint bound to a different device MAC/GUID")
+	}
+
+	// Without a persisted device identity, accountStoreHardware must fail
+	// closed instead of falling back to the host's physical NIC.
+	noDevice := &Login{store: &commerceCheckpointStore{}, creds: Credentials{AppleID: "owner@example.test"}, client: &Client{DSID: "1234"}}
+	_, err = noDevice.accountStoreHardware()
+	var failure *icloud.StorageError
+	if !errors.As(err, &failure) || failure.Stage != "purchase-store-device-identity" {
+		t.Fatalf("missing device did not fail closed: %v", err)
 	}
 }

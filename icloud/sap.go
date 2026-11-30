@@ -3,7 +3,9 @@ package icloud
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -263,6 +265,46 @@ func isVirtualInterface(name string, mac []byte) bool {
 		}
 	}
 	return false
+}
+
+// appleMacOUIs are globally-administered, unicast Apple Inc. IEEE MAC prefixes
+// used to derive a stable, per-account Mac Store network identity so accounts
+// never share the host PC's physical NIC MAC/GUID.
+var appleMacOUIs = [][3]byte{
+	{0x3c, 0x22, 0xfb}, {0xa4, 0x83, 0xe7}, {0xa8, 0x20, 0x66}, {0xf0, 0x18, 0x98},
+	{0x8c, 0x85, 0x90}, {0x14, 0x7d, 0xda}, {0xbc, 0xd0, 0x74}, {0xd0, 0x81, 0x7a},
+	{0x78, 0x4f, 0x43}, {0x98, 0x01, 0xa7}, {0x60, 0xf8, 0x1d}, {0x38, 0xf9, 0xd3},
+	{0xc8, 0x2a, 0x14}, {0x00, 0xcd, 0xfe}, {0x28, 0xcf, 0xe9}, {0x40, 0x6c, 0x8f},
+}
+
+// DeriveAccountStoreHardware deterministically derives an isolated, unicast
+// Apple Mac 6-byte hardware MAC address and 12-hex-char Store GUID from an
+// account's persisted device.json identity.
+func DeriveAccountStoreHardware(identifier []byte, serial string) (string, []byte, error) {
+	if len(identifier) != 16 || bytes.Equal(identifier, make([]byte, 16)) {
+		return "", nil, &StorageError{Stage: "purchase-store-device-identity"}
+	}
+	h := sha256.New()
+	h.Write([]byte("appleservices-store-mac-v1\x00"))
+	h.Write(identifier)
+	h.Write([]byte{0})
+	h.Write([]byte(strings.TrimSpace(serial)))
+	sum := h.Sum(nil)
+
+	oui := appleMacOUIs[int(sum[0])%len(appleMacOUIs)]
+	mac := []byte{oui[0], oui[1], oui[2], sum[1], sum[2], sum[3]}
+	if mac[3] == 0 && mac[4] == 0 && mac[5] == 0 {
+		mac[5] = 1
+	}
+	return validateStoreHardware(mac)
+}
+
+func validateStoreHardware(hardware []byte) (string, []byte, error) {
+	if len(hardware) != 6 || bytes.Equal(hardware, make([]byte, 6)) || hardware[0]&1 != 0 || isVirtualInterface("", hardware) {
+		return "", nil, &StorageError{Stage: "purchase-store-device-identity"}
+	}
+	mac := append([]byte(nil), hardware...)
+	return strings.ToUpper(hex.EncodeToString(mac)), mac, nil
 }
 
 // storeHardwareIdentity returns the stable physical interface address used as

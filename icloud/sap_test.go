@@ -199,3 +199,52 @@ func TestRetryableStoreAuthStatus(t *testing.T) {
 		}
 	}
 }
+
+func TestDeriveAccountStoreHardwareIsolatedPerAccount(t *testing.T) {
+	idA := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	idB := []byte{16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1}
+
+	guidA1, macA1, err := DeriveAccountStoreHardware(idA, "C02A11111111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	guidA2, macA2, err := DeriveAccountStoreHardware(idA, "C02A11111111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if guidA1 != guidA2 || string(macA1) != string(macA2) {
+		t.Fatalf("derived Store hardware is not deterministic: %s vs %s", guidA1, guidA2)
+	}
+	if len(macA1) != 6 || len(guidA1) != 12 || macA1[0]&3 != 0 || isVirtualInterface("", macA1) {
+		t.Fatalf("derived MAC is not a valid globally-administered unicast Mac address: %x (%s)", macA1, guidA1)
+	}
+
+	guidB, macB, err := DeriveAccountStoreHardware(idB, "C02B22222222")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if guidA1 == guidB || string(macA1) == string(macB) {
+		t.Fatalf("distinct accounts collided on the same Store MAC/GUID: %s", guidA1)
+	}
+
+	guidASerial2, _, err := DeriveAccountStoreHardware(idA, "C02A99999999")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if guidA1 == guidASerial2 {
+		t.Fatalf("different serial numbers produced the same Store GUID: %s", guidA1)
+	}
+
+	for _, bad := range [][]byte{nil, {1, 2, 3}, make([]byte, 16), make([]byte, 17)} {
+		if _, _, err := DeriveAccountStoreHardware(bad, "C02BAD"); err == nil {
+			t.Fatalf("accepted invalid device identifier of len %d", len(bad))
+		}
+	}
+
+	for _, oui := range appleMacOUIs {
+		mac := []byte{oui[0], oui[1], oui[2], 0x11, 0x22, 0x33}
+		if mac[0]&3 != 0 || isVirtualInterface("", mac) {
+			t.Fatalf("invalid Apple OUI entry: %x", oui)
+		}
+	}
+}

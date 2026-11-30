@@ -279,3 +279,44 @@ func TestStoreAuthDeadlineWhileWaitingForCode(t *testing.T) {
 		t.Fatal("code provider outlived authentication deadline")
 	}
 }
+
+func TestRestoreFrameworkStoreWithHardwareRejectsMismatchedGUID(t *testing.T) {
+	idA := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	idB := []byte{16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1}
+	guidA, macA, err := DeriveAccountStoreHardware(idA, "C02A11111111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, macB, err := DeriveAccountStoreHardware(idB, "C02B22222222")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r := helperResultFixture()
+	r.GUID = guidA
+	s, err := importFrameworkSession(r, r.Email, r.DSID, guidA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoint, err := s.PrivateCheckpoint(r.Email, r.DSID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	restored, err := RestoreFrameworkStoreWithHardware(checkpoint, r.Email, r.DSID, macA)
+	if err != nil || restored == nil || !restored.MatchesAccount(r.DSID) {
+		t.Fatalf("failed to restore checkpoint with matching account MAC: %v", err)
+	}
+	if _, err := RestoreFrameworkStoreWithHardware(checkpoint, r.Email, r.DSID, macB); err == nil {
+		t.Fatal("accepted checkpoint minted on another account's derived MAC")
+	}
+	hostLikeMAC := []byte{0x28, 0xa4, 0x4a, 0xba, 0xc4, 0x26}
+	if _, err := RestoreFrameworkStoreWithHardware(checkpoint, r.Email, r.DSID, hostLikeMAC); err == nil {
+		t.Fatal("accepted checkpoint across mismatched host MAC")
+	}
+	for _, badMAC := range [][]byte{nil, {1, 2, 3}, {0, 0, 0, 0, 0, 0}, {0x01, 0x11, 0x22, 0x33, 0x44, 0x55}, {0x00, 0x15, 0x5d, 0x01, 0x02, 0x03}} {
+		if _, err := RestoreFrameworkStoreWithHardware(checkpoint, r.Email, r.DSID, badMAC); err == nil {
+			t.Fatalf("accepted invalid hardware MAC %x", badMAC)
+		}
+	}
+}

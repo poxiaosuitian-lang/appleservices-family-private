@@ -67,12 +67,23 @@ func (s *StoreCommerceSession) InvalidateFrameworkStoreSession() {
 }
 
 // AuthenticateFrameworkStore runs the pinned native framework implementation in
-// a bounded child process. Only stdin/stdout carry credentials, never arguments,
-// environment, logs or a persistent keychain. No purchase endpoint is called.
+// a bounded child process using the host physical Store identity. Callers that
+// manage multiple accounts should prefer AuthenticateFrameworkStoreWithHardware.
 func AuthenticateFrameworkStore(ctx context.Context, appleID, password, expectedDSID string, previous *StoreCommerceSession, codeProvider func() (string, error)) (*StoreCommerceSession, error) {
-	guid, hardware, err := storeHardwareIdentity()
+	_, hardware, err := storeHardwareIdentity()
 	if err != nil || isVirtualInterface("", hardware) {
 		return nil, &StorageError{Stage: "purchase-store-physical-hardware"}
+	}
+	return AuthenticateFrameworkStoreWithHardware(ctx, appleID, password, expectedDSID, hardware, previous, codeProvider)
+}
+
+// AuthenticateFrameworkStoreWithHardware runs the pinned native framework
+// implementation bound to an explicit per-account Mac hardware MAC/GUID so
+// separate accounts never share the host physical NIC.
+func AuthenticateFrameworkStoreWithHardware(ctx context.Context, appleID, password, expectedDSID string, hardware []byte, previous *StoreCommerceSession, codeProvider func() (string, error)) (*StoreCommerceSession, error) {
+	guid, mac, err := validateStoreHardware(hardware)
+	if err != nil {
+		return nil, err
 	}
 	path := os.Getenv("APPLESERVICES_STORE_AUTH_HELPER")
 	if path == "" {
@@ -99,7 +110,7 @@ func AuthenticateFrameworkStore(ctx context.Context, appleID, password, expected
 	command.WaitDelay = 2 * time.Second
 	backgroundexec.Configure(command)
 	command.Env = storeAuthEnvironment(os.Environ(), cache)
-	request := storeAuthMessage{Version: 1, Type: "login", Email: appleID, Password: password, ExpectedDSID: expectedDSID, MACAddress: net.HardwareAddr(hardware).String()}
+	request := storeAuthMessage{Version: 1, Type: "login", Email: appleID, Password: password, ExpectedDSID: expectedDSID, MACAddress: net.HardwareAddr(mac).String()}
 	if previous.CanReuseFrameworkState(appleID, expectedDSID) && previous.frameworkGUID == guid {
 		request.State = previous.frameworkState
 	}
@@ -295,11 +306,22 @@ func (s *StoreCommerceSession) PrivateCheckpoint(appleID, dsid string) ([]byte, 
 }
 
 // RestoreFrameworkStore binds saved tokens to both the account and physical
-// Store identity. Callers must perform a read-only server check before use.
+// Store identity. Multi-account callers should prefer RestoreFrameworkStoreWithHardware.
 func RestoreFrameworkStore(data []byte, appleID, dsid string) (*StoreCommerceSession, error) {
-	guid, _, err := storeHardwareIdentity()
+	_, hardware, err := storeHardwareIdentity()
 	if err != nil {
 		return nil, &StorageError{Stage: "purchase-store-physical-hardware"}
+	}
+	return RestoreFrameworkStoreWithHardware(data, appleID, dsid, hardware)
+}
+
+// RestoreFrameworkStoreWithHardware binds saved Store tokens strictly to the
+// account's own derived Mac MAC/GUID, automatically rejecting checkpoints
+// minted on a different or shared host interface.
+func RestoreFrameworkStoreWithHardware(data []byte, appleID, dsid string, hardware []byte) (*StoreCommerceSession, error) {
+	guid, _, err := validateStoreHardware(hardware)
+	if err != nil {
+		return nil, err
 	}
 	return restoreFrameworkCheckpoint(data, appleID, dsid, guid)
 }

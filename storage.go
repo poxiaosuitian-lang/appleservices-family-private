@@ -74,7 +74,11 @@ func (l *Login) CheckStoragePurchaseSession(ctx context.Context, code string) (*
 	if err != nil {
 		return nil, errors.New("appleservices: Store anisette generation failed")
 	}
-	session, err := icloud.AuthenticateStore(ctx, l.creds.AppleID, l.creds.Password, code, headers)
+	hardware, err := l.accountStoreHardware()
+	if err != nil {
+		return nil, err
+	}
+	session, err := icloud.AuthenticateStoreForHardware(ctx, l.creds.AppleID, l.creds.Password, code, headers, hardware)
 	if err != nil {
 		return nil, err
 	}
@@ -129,7 +133,11 @@ func (l *Login) authenticateSkillStoragePurchaseSession(ctx context.Context, cod
 	if l.creds.Password == "" {
 		return nil, &icloud.StorageError{Stage: "purchase-store-reconnect-required"}
 	}
-	session, err := icloud.AuthenticateFrameworkStore(ctx, l.creds.AppleID, l.creds.Password, l.client.DSID, l.storeCommerce, codeProvider)
+	hardware, err := l.accountStoreHardware()
+	if err != nil {
+		return nil, err
+	}
+	session, err := icloud.AuthenticateFrameworkStoreWithHardware(ctx, l.creds.AppleID, l.creds.Password, l.client.DSID, hardware, l.storeCommerce, codeProvider)
 	if err != nil {
 		return nil, err
 	}
