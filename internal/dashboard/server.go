@@ -39,6 +39,7 @@ var assets embed.FS
 type Config struct {
 	Dir, Worker, Library, Python, MacPushSetup string
 	Port                                       int
+	AutoApproveRequests                        bool
 }
 type Server struct {
 	config    Config
@@ -123,6 +124,7 @@ type view struct {
 	StoragePlanStale             bool                            `json:"storage_plan_stale"`
 	HideMyEmailAvailable         bool                            `json:"hide_my_email_available"`
 	ActivationReady              bool                            `json:"activation_ready"`
+	AutoApproveRequests          bool                            `json:"auto_approve_requests"`
 }
 type credentials struct {
 	RememberPassword *bool  `json:"remember_password,omitempty"`
@@ -1035,7 +1037,7 @@ func (s *Server) snapshotFor(ctx context.Context, id string) view {
 	if account == nil && id == "" && len(accounts) > 0 && filepath.Clean(accounts[0].Dir) != filepath.Clean(s.config.Dir) {
 		account, dir = accounts[0], accounts[0].Dir
 	}
-	result := view{Status: s.readStatusFrom(dir), Devices: []control.Device{}}
+	result := view{Status: s.readStatusFrom(dir), Devices: []control.Device{}, AutoApproveRequests: s.config.AutoApproveRequests}
 	if account == nil {
 		s.mu.Lock()
 		result.Launching, result.Message = s.launching, s.message
@@ -1242,6 +1244,9 @@ func (s *Server) startInModeInternal(ctx context.Context, dir string, creds cred
 	}
 	if resume {
 		command.Args = append(command.Args, "-resume-session")
+	}
+	if s.config.AutoApproveRequests {
+		command.Args = append(command.Args, "-auto-approve-signin")
 	}
 	configureProcess(command)
 	for _, entry := range os.Environ() {

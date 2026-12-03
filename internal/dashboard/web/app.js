@@ -1014,18 +1014,21 @@ function render(view) {
   const reqSymbol = $('requestContent')?.querySelector('.request-symbol');
   if (reqSymbol) reqSymbol.textContent = pending ? '!' : '✓';
   $('requestDot').hidden = !pending && !anyPoolPending;
-  $('requestTag').textContent = pending ? (pending.kind === 'unlock' ? '待解锁审批' : '待处理') : '等待请求';
+  $('requestTag').textContent = pending
+    ? (pending.kind === 'unlock' ? '待解锁审批' : '待处理')
+    : (view.auto_approve_requests ? '自动审批已开启' : '等待请求');
   $('requestTag').classList.toggle('pending', !!pending);
+  $('requestTag').classList.toggle('ready', !pending && !!view.auto_approve_requests);
   $('requestTitle').textContent = pending
     ? (pending.kind === 'unlock' ? '收到 Mac 解锁账户请求' : pending.kind === 'circle' ? '官方客户端配对验证' : '收到新的 Apple 登录请求')
-    : '没有待处理的登录请求';
+    : (view.auto_approve_requests ? '已开启自动审批' : '没有待处理的登录请求');
   $('requestText').textContent = pending
     ? (pending.kind === 'unlock'
       ? 'Apple 请求使用此虚拟 Mac 解锁你的 Apple 账户（iforgot.apple.com）。点击“允许解锁账户”后即可返回网页继续操作。'
       : pending.kind === 'circle'
         ? '允许后会显示配对码，请输入到发起验证的官方客户端。'
         : '请确认这是你正在进行的登录。')
-    : '';
+    : (view.auto_approve_requests ? '收到 Apple 登录请求或 Mac 解锁请求时会自动批准，无需手动点击。' : '');
   $('allowButton').textContent = pending?.kind === 'unlock'
     ? '允许解锁账户'
     : pending?.kind === 'circle'

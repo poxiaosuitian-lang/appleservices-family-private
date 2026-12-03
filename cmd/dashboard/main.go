@@ -18,6 +18,7 @@ func main() {
 	macPushSetup := flag.String("mac-push-setup", "./tools/mac-push-check.py", "account-isolated Mac APS bootstrap")
 	port := flag.Int("port", 18741, "loopback dashboard port")
 	resumeAccounts := flag.Bool("resume-accounts", true, "start saved accounts that have no running worker on dashboard startup")
+	autoApproveRequests := flag.Bool("auto-approve-requests", true, "automatically approve incoming Apple sign-in and account unlock requests")
 	flag.Parse()
 	absDir, _ := filepath.Abs(*dir)
 	absWorker, _ := filepath.Abs(*worker)
@@ -25,7 +26,7 @@ func main() {
 	absMacPushSetup, _ := filepath.Abs(*macPushSetup)
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
-	server, err := dashboard.New(dashboard.Config{Dir: absDir, Worker: absWorker, Library: absLibrary, Python: *python, MacPushSetup: absMacPushSetup, Port: *port})
+	server, err := dashboard.New(dashboard.Config{Dir: absDir, Worker: absWorker, Library: absLibrary, Python: *python, MacPushSetup: absMacPushSetup, Port: *port, AutoApproveRequests: *autoApproveRequests})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

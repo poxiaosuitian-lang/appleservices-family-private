@@ -282,25 +282,39 @@ func (s *Server) standbyPushLoop(ctx context.Context, account *Account, entry *s
 			if event.Unsupported || (event.AccountID != "" && event.AccountID != adsid) {
 				return nil
 			}
+			autoApproveReqID := ""
 			entry.mu.Lock()
-			defer entry.mu.Unlock()
 			switch event.Command {
 			case aps.SignInRequestCommand:
 				entry.pendingTx = event.TransactionID
 				entry.pendingCmd = aps.SignInRequestCommand
 				entry.pendingKind = ""
 				entry.receivedAt = time.Now().UTC()
+				if s.config.AutoApproveRequests && event.TransactionID != "" {
+					autoApproveReqID = standbyRequestID(event.TransactionID)
+				}
 			case aps.UnlockAccountCommand:
 				entry.pendingTx = event.TransactionID
 				entry.pendingCmd = aps.UnlockAccountCommand
 				entry.pendingKind = "unlock"
 				entry.receivedAt = time.Now().UTC()
+				if s.config.AutoApproveRequests && event.TransactionID != "" {
+					autoApproveReqID = standbyRequestID(event.TransactionID)
+				}
 			case aps.CancelRequestCommand:
 				if entry.pendingTx != "" && entry.pendingTx == event.PreviousTransactionID {
 					entry.pendingTx = ""
 					entry.pendingCmd = 0
 					entry.pendingKind = ""
 				}
+			}
+			entry.mu.Unlock()
+			if autoApproveReqID != "" {
+				go func(reqID string) {
+					autoCtx, autoCancel := context.WithTimeout(ctx, 25*time.Second)
+					defer autoCancel()
+					s.standbyPushAction(autoCtx, account, control.Action{Action: "allow", RequestID: reqID})
+				}(autoApproveReqID)
 			}
 			return nil
 		})

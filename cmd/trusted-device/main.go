@@ -70,6 +70,7 @@ func run() (runErr error) {
 	useSavedPassword := flag.Bool("use-saved-password", false, "start a new login using the password saved for this account")
 	rememberPassword := flag.Bool("remember-password", false, "save a verified password with Windows user encryption for automatic reconnect")
 	forgetPassword := flag.Bool("forget-password", false, "remove the saved password after this successful login")
+	autoApprove := flag.Bool("auto-approve-signin", false, "automatically approve incoming Apple sign-in and account unlock requests")
 	flag.Parse()
 	if *background {
 		*controlAPI = true
@@ -1925,8 +1926,9 @@ func run() (runErr error) {
 				continue
 			}
 			pendingMu.Lock()
+			preserveCircle := false
 			if event.Command == 100 {
-				preserveCircle := pending == event.TransactionID && pendingKind == "circle"
+				preserveCircle = pending == event.TransactionID && pendingKind == "circle"
 				if pending != event.TransactionID {
 					pendingKind = ""
 				}
@@ -1986,12 +1988,31 @@ func run() (runErr error) {
 				fmt.Fprintln(os.Stderr, "Apple delivered a device-status notification for this account. This does not verify code generation.")
 			}
 			if event.Command == 100 {
-				if *background {
+				if *autoApprove && !*listenOnly && !preserveCircle {
+					autoCtx, autoCancel := context.WithTimeout(ctx, 25*time.Second)
+					res := performAction(autoCtx, "allow", requestID(event.TransactionID), "", "", "", nil, "")
+					autoCancel()
+					if res.OK {
+						fmt.Fprintln(os.Stderr, "Auto-approved AuthKit sign-in request.")
+					} else {
+						fmt.Fprintln(os.Stderr, "Auto-approval of AuthKit sign-in request did not complete; kept pending for manual approval.")
+					}
+				} else if *background {
 					fmt.Fprintln(os.Stderr, "An AuthKit sign-in request arrived for this account; no automatic approval in background mode.")
 				} else if *listenOnly {
 					fmt.Fprintln(os.Stderr, "An AuthKit sign-in request arrived for this account. Code generation is unavailable in observation mode.")
 				} else {
 					fmt.Fprintln(os.Stderr, "A sign-in request arrived for this account. Type allow to display a code, deny to reject it, or press Enter to ignore.")
+				}
+			}
+			if event.Command == aps.UnlockAccountCommand && *autoApprove && !*listenOnly {
+				autoCtx, autoCancel := context.WithTimeout(ctx, 25*time.Second)
+				res := performAction(autoCtx, "allow", requestID(event.TransactionID), "", "", "", nil, "")
+				autoCancel()
+				if res.OK {
+					fmt.Fprintln(os.Stderr, "Auto-approved Apple Account unlock request.")
+				} else {
+					fmt.Fprintln(os.Stderr, "Auto-approval of Apple Account unlock request did not complete; kept pending for manual approval.")
 				}
 			}
 			if event.Command == aps.UnlockAccountCommand {

@@ -186,3 +186,74 @@ func TestStandbyPushReceivesAndApprovesMacUnlockWhileAccountStopped(t *testing.T
 		t.Fatal("stopStandbyPushForDir did not close standby push transport")
 	}
 }
+
+func TestStandbyPushAutoApprovesSignInAndUnlockRequests(t *testing.T) {
+	server, err := New(Config{Dir: t.TempDir(), Port: 0, AutoApproveRequests: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.listener.Close()
+
+	account, token := standbyFixture(t, 9)
+	server.accounts = []*Account{account}
+
+	fake := newFakeStandbyPush(token)
+	server.newStandbyPush = func(st aps.State) (standbyPushTransport, error) {
+		return fake, nil
+	}
+
+	type approval struct {
+		cmd   int
+		tx    string
+		allow bool
+	}
+	approved := make(chan approval, 4)
+	server.respondStandbyPush = func(_ context.Context, _ nativeadi.Config, _, _ string, cmd int, tx string, allow bool) (string, error) {
+		approved <- approval{cmd: cmd, tx: tx, allow: allow}
+		if cmd == aps.SignInRequestCommand {
+			return "123456", nil
+		}
+		return "", nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	server.reconcileStandbyPush(ctx)
+	defer server.stopAllStandbyPush()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !server.standbyPushConnected(account) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	fake.events <- aps.Event{Command: aps.SignInRequestCommand, AccountID: "adsid-fixture", TransactionID: "signin-auto-1"}
+	select {
+	case got := <-approved:
+		if got.cmd != aps.SignInRequestCommand || got.tx != "signin-auto-1" || !got.allow {
+			t.Fatalf("unexpected sign-in auto-approval: %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for sign-in auto-approval")
+	}
+
+	fake.events <- aps.Event{Command: aps.UnlockAccountCommand, AccountID: "adsid-fixture", TransactionID: "unlock-auto-2"}
+	select {
+	case got := <-approved:
+		if got.cmd != aps.UnlockAccountCommand || got.tx != "unlock-auto-2" || !got.allow {
+			t.Fatalf("unexpected unlock auto-approval: %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for unlock auto-approval")
+	}
+
+	// Pending state must clear automatically without manual action.
+	for time.Now().Before(time.Now().Add(time.Second)) {
+		if server.standbyPending(account) == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if snap := server.snapshotFor(context.Background(), account.ID); snap.Pending != nil || !snap.AutoApproveRequests {
+		t.Fatalf("expected auto-approved clean snapshot, got pending=%+v auto=%v", snap.Pending, snap.AutoApproveRequests)
+	}
+}
