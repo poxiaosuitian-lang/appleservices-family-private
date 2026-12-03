@@ -279,8 +279,18 @@ func (s *Server) addAccount(ctx context.Context, creds credentials) (control.Res
 	return result, id
 }
 
-// removeAccount stops one account and unregisters it. Its directory is kept on
-// disk so its device identity is not destroyed by an accidental click.
+func (s *Server) safeAccountDirToDelete(dir string) bool {
+	cleanDir := filepath.Clean(dir)
+	cleanRoot := filepath.Clean(s.config.Dir)
+	accountsRoot := filepath.Clean(filepath.Join(cleanRoot, "accounts"))
+	if cleanDir == "" || cleanDir == cleanRoot || cleanDir == accountsRoot {
+		return false
+	}
+	return filepath.Clean(filepath.Dir(cleanDir)) == accountsRoot
+}
+
+// removeAccount stops one account, unregisters it, and deletes its isolated
+// paired Mac environment directory under accounts/<id>.
 func (s *Server) removeAccount(ctx context.Context, id string) control.Result {
 	s.accountsMu.Lock()
 	var target *Account
@@ -309,7 +319,21 @@ func (s *Server) removeAccount(ctx context.Context, id string) control.Result {
 		s.accounts = append(s.accounts, &Account{ID: entry.ID, Name: entry.Name, AppleID: entry.AppleID, Dir: entry.Dir, CreatedAt: entry.CreatedAt})
 	}
 	s.accountsMu.Unlock()
-	return control.Result{OK: true, Message: "已从列表移除，设备身份仍保留在 accounts/" + target.ID}
+	if s.safeAccountDirToDelete(target.Dir) {
+		var removeErr error
+		for attempt := 0; attempt < 5; attempt++ {
+			removeErr = os.RemoveAll(target.Dir)
+			if removeErr == nil {
+				break
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		if removeErr != nil {
+			return control.Result{OK: true, Message: "已从列表移除，但本地 Mac 环境目录清理未完成（accounts/" + target.ID + "）"}
+		}
+		return control.Result{OK: true, Message: "已移除该账号并删除配对的本地 Mac 环境（accounts/" + target.ID + "）"}
+	}
+	return control.Result{OK: true, Message: "已从列表移除该账号"}
 }
 
 func maskAccount(appleID string) string {

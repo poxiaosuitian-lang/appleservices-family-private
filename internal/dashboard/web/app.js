@@ -674,12 +674,45 @@ function openLogin(mode) {
   $('password').value = '';
   $('password').required = !hasSavedPassword;
   $('password').placeholder = hasSavedPassword ? '已加密记住密码，留空直接复用（或输入新密码）' : '输入 Apple 账户密码';
-  $('rememberPassword').checked = hasSavedPassword;
+  $('rememberPassword').checked = mode === 'add' ? true : hasSavedPassword;
   $('twofactor').value = 'trusted-device';
   $('loginDialog').querySelector('h2').textContent = mode === 'add' ? '添加 Apple 账户' : '重新连接当前账号';
   renderLoginState();
   $('loginDialog').showModal();
-  ($('appleID').readOnly ? $('password') : $('appleID')).focus();
+  if (hasSavedPassword) {
+    $('loginForm').querySelector('button[type="submit"]')?.focus();
+  } else {
+    ($('appleID').readOnly ? $('password') : $('appleID')).focus();
+  }
+}
+
+async function reconnectWithSavedPassword() {
+  if (busy || loginSubmitting) { notice('正在连接 Apple，请稍等'); return; }
+  const canReuse = !!current?.status?.password_remembered && !!current?.login_account;
+  const passwordRejected = /拒绝了当前密码|重新输入当前账号密码/.test(current?.message || '');
+  if (!canReuse || passwordRejected) {
+    openLogin('reconnect');
+    return;
+  }
+  const targetAccount = selectedAccount;
+  const creds = { apple_id: current.login_account, password: '', twofactor: 'trusted-device', remember_password: true };
+  busy = true;
+  loginSubmitting = true;
+  renderLoginState();
+  try {
+    const result = await api('start', creds, { account: targetAccount });
+    if (!result.ok) throw new Error(result.message);
+    notice(result.message || '已使用本机加密保存的密码重新连接 Apple');
+    activity(result.message || '已使用已保存密码重新连接');
+  } catch (error) {
+    notice(error.message, true);
+    if (/密码/.test(error.message || '')) openLogin('reconnect');
+  } finally {
+    busy = false;
+    loginSubmitting = false;
+    renderLoginState();
+    await poll();
+  }
 }
 
 function renderLoginState() {
@@ -1475,7 +1508,7 @@ $('addAccountButtonSecondary').addEventListener('click', () => openLogin('add'))
 $('removeAccountButton').addEventListener('click', async () => {
   if (busy) return;
   if (!selectedAccount) { notice('当前是内置账号，先在左侧选择要移除的账号', true); return; }
-  if (!confirm('从列表移除该账号？设备身份仍保留在磁盘上，可重新添加。')) return;
+  if (!confirm('确定移除该账号并彻底删除配对的本地 Mac 环境（含设备身份、本地会话与缓存，不可恢复）？')) return;
   busy = true;
   try {
     const result = await api('accounts/remove', { id: selectedAccount });
@@ -1483,6 +1516,7 @@ $('removeAccountButton').addEventListener('click', async () => {
     notice(result.message);
     selectedAccount = '';
     localStorage.removeItem('selected-account');
+    await loadGlobalProxy();
   } catch (error) {
     notice(error.message, true);
   } finally {
@@ -1497,9 +1531,9 @@ $('copyButton').addEventListener('click', async () => {
 });
 $('allowButton').addEventListener('click', () => { if (current?.pending) action('allow', { request_id: current.pending.id }); });
 $('denyButton').addEventListener('click', () => { if (current?.pending) action('deny', { request_id: current.pending.id }); });
-$('startButton').addEventListener('click', () => openLogin('reconnect'));
+$('startButton').addEventListener('click', () => reconnectWithSavedPassword());
 $('reloginButton').addEventListener('click', () => {
-  if (!$('reloginButton').disabled && current?.selected === selectedAccount) openLogin('reconnect');
+  if (!$('reloginButton').disabled && current?.selected === selectedAccount) reconnectWithSavedPassword();
 });
 $('closeLogin').addEventListener('click', () => { $('password').value = ''; $('loginDialog').close(); });
 $('loginDialog').addEventListener('close', () => { $('password').value = ''; });

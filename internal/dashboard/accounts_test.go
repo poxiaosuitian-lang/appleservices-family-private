@@ -171,3 +171,38 @@ func TestNewIdentityIsNeverACopy(t *testing.T) {
 		t.Fatal("two generated identities collided")
 	}
 }
+
+func TestRemoveAccountDeletesPairedMacEnvironment(t *testing.T) {
+	root := t.TempDir()
+	server, err := New(Config{Dir: root, Worker: filepath.Join(root, "missing-worker.exe"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.listener.Close()
+
+	_, id1 := server.addAccount(context.Background(), credentials{AppleID: "keep@example.test", Password: "pw1"})
+	_, id2 := server.addAccount(context.Background(), credentials{AppleID: "delete@example.test", Password: "pw2"})
+	if id1 == "" || id2 == "" {
+		t.Fatalf("failed to register test accounts: id1=%q id2=%q", id1, id2)
+	}
+	keepDir := server.lookup(id1).Dir
+	deleteDir := server.lookup(id2).Dir
+
+	if server.safeAccountDirToDelete(root) || server.safeAccountDirToDelete(filepath.Join(root, "accounts")) {
+		t.Fatal("safeAccountDirToDelete allowed root or accounts parent deletion")
+	}
+
+	res := server.removeAccount(context.Background(), id2)
+	if !res.OK {
+		t.Fatalf("removeAccount failed: %+v", res)
+	}
+	if _, err := os.Stat(deleteDir); !os.IsNotExist(err) {
+		t.Fatalf("expected removed account Mac environment dir %q to be deleted, stat err=%v", deleteDir, err)
+	}
+	if _, err := os.Stat(keepDir); err != nil {
+		t.Fatalf("removing one account damaged another account directory: %v", err)
+	}
+	if server.lookup(id2) != nil || len(server.accounts) != 1 {
+		t.Fatalf("removed account still present in registry: len=%d", len(server.accounts))
+	}
+}
