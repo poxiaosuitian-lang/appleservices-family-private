@@ -113,10 +113,10 @@ func transientLoginFailure(err error) bool {
 	}
 	var device *gsa.DeviceRequestError
 	if errors.As(err, &device) {
-		return device.HTTPStatus/100 == 5
+		return device.Transport || device.HTTPStatus/100 == 5
 	}
 	var delegate *icloud.DelegateError
-	return errors.As(err, &delegate) && delegate.HTTPStatus/100 == 5
+	return errors.As(err, &delegate) && (delegate.Transport || delegate.HTTPStatus/100 == 5)
 }
 
 // The retry timer is inactive while the session is healthy.

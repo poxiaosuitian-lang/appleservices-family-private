@@ -25,9 +25,13 @@ type DeviceRequestError struct {
 	HTTPStatus    int
 	Code          int64
 	ServerMessage string
+	Transport     bool
 }
 
 func (e *DeviceRequestError) Error() string {
+	if e.Transport {
+		return "gsa: account-device request transport failed"
+	}
 	return fmt.Sprintf("gsa: account-device request status %d (ec=%d)", e.HTTPStatus, e.Code)
 }
 
@@ -71,7 +75,7 @@ func (c *Client) accountRequest(method, endpoint string, headers map[string]stri
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, errors.New("gsa: account-device request transport failed")
+		return nil, &DeviceRequestError{Transport: true}
 	}
 	defer resp.Body.Close()
 	data, readErr := readAccountResponse(resp)

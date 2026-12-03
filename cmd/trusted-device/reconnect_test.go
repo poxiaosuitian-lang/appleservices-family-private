@@ -148,7 +148,8 @@ func TestTransientLoginFailureClassification(t *testing.T) {
 		{&icloud.StorageError{Stage: "transport"}, true}, {&icloud.StorageError{Stage: "settings-transport"}, true},
 		{&icloud.StorageError{Stage: "authentication"}, false}, {&icloud.StorageError{HTTPStatus: 403}, false},
 		{&gsa.AuthenticationError{HTTPStatus: 503}, true}, {&gsa.AuthenticationError{Code: -20101}, false},
-		{&gsa.DeviceRequestError{HTTPStatus: 429}, false}, {errVerificationRequired, false},
+		{&gsa.DeviceRequestError{HTTPStatus: 429}, false}, {&gsa.DeviceRequestError{Transport: true}, true},
+		{&icloud.DelegateError{Transport: true}, true}, {errVerificationRequired, false},
 		{errors.New("different account"), false},
 	} {
 		if transientLoginFailure(tc.err) != tc.want {

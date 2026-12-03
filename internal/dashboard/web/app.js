@@ -1282,8 +1282,8 @@ $('renewButton').addEventListener('click', () => action('validate-account'));
 $('storageButton').addEventListener('click', () => action('storage-info'));
 $('primaryMailCheck').addEventListener('click', () => action('mail-check'));
 $('primaryMailEnsure').addEventListener('click', () => action('mail-ensure'));
-$('itunesStoreCheck')?.addEventListener('click', () => action('itunes-check-us'));
-$('itunesStoreOnboard')?.addEventListener('click', () => action('itunes-onboard-us'));
+$('itunesStoreCheck')?.addEventListener('click', () => action('itunes-check-us').finally(loadGlobalProxy));
+$('itunesStoreOnboard')?.addEventListener('click', () => action('itunes-onboard-us').finally(loadGlobalProxy));
 $('appPasswordEnsure').addEventListener('click', () => {
   if (!$('appPasswordEnsure').disabled && current?.selected === selectedAccount) action('app-password-ensure');
 });

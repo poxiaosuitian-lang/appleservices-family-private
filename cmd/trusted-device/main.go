@@ -1254,7 +1254,11 @@ func run() (runErr error) {
 			if !ok {
 				return control.Result{Message: "请重新连接账号加载美区 iTunes 开通协议", Stage: "worker-upgrade-required"}
 			}
-			return itunesOnboardingAction(actionCtx, *dir, appleID, commandNote, action == "itunes-check-us", onboarder, func() (string, error) { return generateCode(actionCtx) })
+			res := itunesOnboardingAction(actionCtx, *dir, appleID, commandNote, action == "itunes-check-us", onboarder, func() (string, error) { return generateCode(actionCtx) })
+			if res.OK && res.Stage == "itunes-onboard-completed" && status.State == "refresh_failed" {
+				renew()
+			}
+			return res
 		}
 
 		if action == "gift-prepare" || action == "gift-redeem" {
@@ -1857,7 +1861,7 @@ func run() (runErr error) {
 			if err := status.save(*dir); err != nil {
 				return err
 			}
-			if result.err == nil && renewalRecovery.channel() != nil {
+			if result.err == nil && (renewalRecovery.channel() != nil || status.State == "refresh_failed") {
 				// A restored push connection is evidence that the network is back.
 				// Retry the interrupted read/login without waiting for the normal tick.
 				renew()

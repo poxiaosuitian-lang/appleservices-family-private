@@ -172,6 +172,7 @@ type DelegateError struct {
 	ReasonCode      string
 	ProtocolVersion string
 	Stage           string
+	Transport       bool
 }
 
 func (e *DelegateError) Error() string {
@@ -219,7 +220,7 @@ func finishDelegate(result *types.HTTPResult, err error, adsid, label string) (D
 		}
 	}
 	if err != nil && (result == nil || result.StatusCode == 0 || result.StatusCode == 200) {
-		return DelegateTokens{}, fmt.Errorf("icloud: %s transport failed", label)
+		return DelegateTokens{}, &DelegateError{Stage: label + " transport failed", Transport: true}
 	}
 	if result == nil {
 		return DelegateTokens{}, errors.New("icloud: delegate returned no response")
