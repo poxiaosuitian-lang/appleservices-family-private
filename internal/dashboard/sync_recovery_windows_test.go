@@ -266,3 +266,151 @@ func TestRecoveryStatusDoesNotLeakAcrossDisabledAccounts(t *testing.T) {
 		t.Fatal("explicit opt-out leaked across changed destination URL")
 	}
 }
+
+func TestRecoveryPrunesDeletedAndMismatchedAccounts(t *testing.T) {
+	dir := t.TempDir()
+	s, err := New(Config{Dir: dir, Worker: filepath.Join(dir, "missing-worker.exe"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.listener.Close()
+
+	_, idKeep := s.addAccount(context.Background(), credentials{AppleID: "keep@example.test", Password: "pw1"})
+	_, idDrop := s.addAccount(context.Background(), credentials{AppleID: "drop@example.test", Password: "pw2"})
+	cfg, err := s.changeSyncProfiles(syncProfileInput{Operation: "save", URL: "https://fixture.example.test", Token: strings.Repeat("k", 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keepSrc := hmesync.SourceID("keep@example.test")
+	dropSrc := hmesync.SourceID("drop@example.test")
+	ghostSrc := hmesync.SourceID("ghost@example.test")
+	cfg.Profiles[0].RecoverySources = map[string]string{
+		idKeep:       keepSrc,
+		idDrop:       dropSrc,
+		"99-deleted": ghostSrc,
+	}
+	if err := s.writeSyncProfiles(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// Removing idDrop immediately strips it from RecoverySources.
+	if res := s.removeAccount(context.Background(), idDrop); !res.OK {
+		t.Fatalf("removeAccount failed: %+v", res)
+	}
+	afterRemove, err := s.readSyncProfiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := afterRemove.Profiles[0].RecoverySources[idDrop]; exists {
+		t.Fatal("removeAccount left deleted account in RecoverySources")
+	}
+
+	// pruneStaleRecoveryProfiles strips pre-existing ghost/deleted entries while preserving idKeep.
+	pruned, err := s.pruneStaleRecoveryProfiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotSources := pruned.Profiles[0].RecoverySources
+	if len(gotSources) != 1 || gotSources[idKeep] != keepSrc {
+		t.Fatalf("unexpected pruned RecoverySources: %+v", gotSources)
+	}
+}
+
+type fakeRecoveryClient struct {
+	badSource string
+	job       *hmesync.RecoveryJob
+	completed chan string
+}
+
+func (f *fakeRecoveryClient) Wait(ctx context.Context, _, _, _ string, sources []string) (*hmesync.RecoveryJob, error) {
+	for _, s := range sources {
+		if s == f.badSource {
+			return nil, hmesync.ErrRecoveryBinding
+		}
+	}
+	if f.job != nil {
+		for _, s := range sources {
+			if s == f.job.SourceID {
+				out := *f.job
+				f.job = nil
+				return &out, nil
+			}
+		}
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+func (f *fakeRecoveryClient) Complete(_ context.Context, _, _, _ string, _ hmesync.RecoveryJob, outcome string) error {
+	f.completed <- outcome
+	return nil
+}
+func (f *fakeRecoveryClient) Close() {}
+
+func TestRecoveryListenerIsolatesUnboundSourceOn409(t *testing.T) {
+	dir := t.TempDir()
+	executable, _ := os.Executable()
+	s, err := New(Config{Dir: dir, Worker: executable, Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.listener.Close()
+
+	goodDir := filepath.Join(dir, "good")
+	badDir := filepath.Join(dir, "bad")
+	_ = os.MkdirAll(goodDir, 0700)
+	_ = os.MkdirAll(badDir, 0700)
+	goodAcc := &Account{ID: "01-good", AppleID: "good@example.test", Dir: goodDir}
+	badAcc := &Account{ID: "02-bad", AppleID: "bad@example.test", Dir: badDir}
+	s.accounts = []*Account{goodAcc, badAcc}
+
+	goodSrc := hmesync.SourceID(goodAcc.AppleID)
+	badSrc := hmesync.SourceID(badAcc.AppleID)
+	cfg, err := s.changeSyncProfiles(syncProfileInput{Operation: "save", URL: "https://destination.example.test", Token: strings.Repeat("k", 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Profiles[0].RecoverySources = map[string]string{
+		goodAcc.ID: goodSrc,
+		badAcc.ID:  badSrc,
+	}
+	if err := s.writeSyncProfiles(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(control.Result{OK: true, ServerLogin: &hmesync.LoginResult{State: "ready", SourceID: goodSrc}})
+	}))
+	defer worker.Close()
+	for name, value := range map[string]any{
+		"control.json": control.Record{PID: os.Getpid(), URL: worker.URL, Token: strings.Repeat("a", 64)},
+		"runtime.json": Status{PID: os.Getpid(), Running: true, Authenticated: true},
+	} {
+		raw, _ := json.Marshal(value)
+		if err := os.WriteFile(filepath.Join(goodDir, name), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fake := &fakeRecoveryClient{
+		badSource: badSrc,
+		job:       &hmesync.RecoveryJob{ID: "job-good-1", Lease: strings.Repeat("a", 64), SourceID: goodSrc, Kind: "apple_login"},
+		completed: make(chan string, 2),
+	}
+	s.newRecoveryClient = func() recoveryClient { return fake }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { defer close(done); s.listenRecovery(ctx, cfg.Profiles[0]) }()
+
+	select {
+	case outcome := <-fake.completed:
+		if outcome != "ready" {
+			t.Fatalf("expected recovery outcome ready after isolating 409 source, got %q", outcome)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for recovery listener to isolate 409 source and process healthy job")
+	}
+	cancel()
+	<-done
+}

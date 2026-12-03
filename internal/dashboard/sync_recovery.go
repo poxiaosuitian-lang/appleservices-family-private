@@ -5,11 +5,18 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"sort"
 	"time"
 
 	"github.com/Laky-64/appleservices/internal/control"
 	"github.com/Laky-64/appleservices/internal/hmesync"
 )
+
+type recoveryClient interface {
+	Wait(ctx context.Context, base, token, clientID string, sources []string) (*hmesync.RecoveryJob, error)
+	Complete(ctx context.Context, base, token, clientID string, job hmesync.RecoveryJob, outcome string) error
+	Close()
+}
 
 // Sources bind opt-in to both the account ID and its verified login identity.
 // They live inside the DPAPI-encrypted server profile, never browser storage.
@@ -80,6 +87,98 @@ func (s *Server) serveSyncRecovery(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, `{"message":"服务器配置已更改，请重新打开窗口"}`, 400)
 }
 
+func (s *Server) pruneRemovedAccountRecovery(accountID, sourceID string) {
+	if accountID == "" && sourceID == "" {
+		return
+	}
+	s.syncProfilesMu.Lock()
+	defer s.syncProfilesMu.Unlock()
+	cfg, err := s.readSyncProfiles()
+	if err != nil {
+		return
+	}
+	changed := false
+	for i := range cfg.Profiles {
+		p := &cfg.Profiles[i]
+		profileChanged := false
+		if accountID != "" {
+			if old, ok := p.RecoverySources[accountID]; ok {
+				delete(p.RecoverySources, accountID)
+				if old != "" {
+					delete(p.RecoveryHandled, old)
+					delete(p.RecoveryHandled, old+":web")
+				}
+				profileChanged = true
+			}
+			if _, ok := p.RecoveryDisabled[accountID]; ok {
+				delete(p.RecoveryDisabled, accountID)
+				profileChanged = true
+			}
+		}
+		if sourceID != "" {
+			for id, src := range p.RecoverySources {
+				if src == sourceID {
+					delete(p.RecoverySources, id)
+					profileChanged = true
+				}
+			}
+			if _, ok := p.RecoveryHandled[sourceID]; ok {
+				delete(p.RecoveryHandled, sourceID)
+				profileChanged = true
+			}
+			if _, ok := p.RecoveryHandled[sourceID+":web"]; ok {
+				delete(p.RecoveryHandled, sourceID+":web")
+				profileChanged = true
+			}
+		}
+		if profileChanged {
+			p.RecoveryRevision++
+			changed = true
+		}
+	}
+	if changed {
+		_ = s.writeSyncProfiles(cfg)
+	}
+}
+
+func (s *Server) pruneStaleRecoveryProfiles() (syncProfiles, error) {
+	s.syncProfilesMu.Lock()
+	defer s.syncProfilesMu.Unlock()
+	config, err := s.readSyncProfiles()
+	if err != nil {
+		return config, err
+	}
+	changed := false
+	for i := range config.Profiles {
+		p := &config.Profiles[i]
+		profileChanged := false
+		for id, src := range p.RecoverySources {
+			acc := s.lookup(id)
+			if acc == nil || hmesync.SourceID(acc.AppleID) != src {
+				delete(p.RecoverySources, id)
+				delete(p.RecoveryHandled, src)
+				delete(p.RecoveryHandled, src+":web")
+				profileChanged = true
+			}
+		}
+		for id, src := range p.RecoveryDisabled {
+			acc := s.lookup(id)
+			if acc == nil || hmesync.SourceID(acc.AppleID) != src {
+				delete(p.RecoveryDisabled, id)
+				profileChanged = true
+			}
+		}
+		if profileChanged {
+			p.RecoveryRevision++
+			changed = true
+		}
+	}
+	if changed {
+		_ = s.writeSyncProfiles(config)
+	}
+	return config, nil
+}
+
 // The timer only reconciles local configuration and long-lived wait requests.
 // No timer in this service performs an Apple status check or sign-in.
 func (s *Server) runRecoveryListeners(ctx context.Context) {
@@ -95,9 +194,7 @@ func (s *Server) runRecoveryListeners(ctx context.Context) {
 		}
 	}()
 	reconcile := func() {
-		s.syncProfilesMu.Lock()
-		config, err := s.readSyncProfiles()
-		s.syncProfilesMu.Unlock()
+		config, err := s.pruneStaleRecoveryProfiles()
 		if err != nil {
 			return
 		}
@@ -145,28 +242,125 @@ func (s *Server) runRecoveryListeners(ctx context.Context) {
 		}
 	}
 }
-func (s *Server) listenRecovery(ctx context.Context, p syncProfile) {
-	client := hmesync.NewRecoveryClient()
-	defer client.Close()
+
+func (s *Server) recoverySourcesForProfile(p syncProfile) []string {
+	seen := make(map[string]bool, len(p.RecoverySources))
 	sources := make([]string, 0, len(p.RecoverySources))
-	for _, source := range p.RecoverySources {
+	for id, source := range p.RecoverySources {
+		acc := s.lookup(id)
+		if acc == nil || hmesync.SourceID(acc.AppleID) != source || seen[source] {
+			continue
+		}
+		seen[source] = true
 		sources = append(sources, source)
 	}
+	sort.Strings(sources)
+	return sources
+}
+
+func (s *Server) processRecoveryJob(ctx context.Context, client recoveryClient, p syncProfile, job hmesync.RecoveryJob) bool {
+	s.setRecoveryStatus(p.ID, "recovering", "正在响应服务器请求，恢复 Apple 登录")
+	outcome := s.handleRecoveryJob(ctx, p, job)
+	if ctx.Err() != nil {
+		return false
+	}
+	ackCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	err := client.Complete(ackCtx, p.URL, p.Token, p.ID, job, outcome)
+	cancel()
+	if err != nil {
+		s.setRecoveryStatus(p.ID, "disconnected", "恢复结果未获服务器确认，不重复提交登录")
+		return waitRecovery(ctx, 30*time.Second)
+	}
+	message := "服务器登录已恢复"
+	switch outcome {
+	case "verification_required":
+		message = "Apple 要求人工验证，请打开同步窗口完成验证"
+	case "failed":
+		message = "登录恢复失败，等待服务器处理"
+	case "local_unavailable":
+		message = "本机账号离线或正在处理其他请求"
+	}
+	s.setRecoveryStatus(p.ID, outcome, message)
+	return waitRecovery(ctx, time.Second)
+}
+
+func (s *Server) listenRecovery(ctx context.Context, p syncProfile) {
+	var client recoveryClient
+	if s.newRecoveryClient != nil {
+		client = s.newRecoveryClient()
+	} else {
+		client = hmesync.NewRecoveryClient()
+	}
+	defer client.Close()
+	allSources := s.recoverySourcesForProfile(p)
+	if len(allSources) == 0 {
+		return
+	}
+	skippedUntil := map[string]time.Time{}
 	failures := 0
 	for ctx.Err() == nil {
+		now := time.Now()
+		activeSources := make([]string, 0, len(allSources))
+		for _, source := range allSources {
+			if until, skipped := skippedUntil[source]; skipped && now.Before(until) {
+				continue
+			}
+			activeSources = append(activeSources, source)
+		}
+		if len(activeSources) == 0 {
+			s.setRecoveryStatus(p.ID, "disconnected", hmesync.ErrRecoveryBinding.Error())
+			if !waitRecovery(ctx, time.Minute) {
+				return
+			}
+			clear(skippedUntil)
+			continue
+		}
 		s.setRecoveryStatus(p.ID, "listening", "等待服务器登录恢复任务")
-		job, err := client.Wait(ctx, p.URL, p.Token, p.ID, sources)
+		job, err := client.Wait(ctx, p.URL, p.Token, p.ID, activeSources)
 		if ctx.Err() != nil {
 			return
 		}
 		if err != nil {
-			failures++
-			s.setRecoveryStatus(p.ID, "disconnected", err.Error())
-			// Configuration errors require a changed key/binding, not retries.
-			// The listener supervisor restarts when that profile changes.
-			if errors.Is(err, hmesync.ErrSyncUnauthorized) || errors.Is(err, hmesync.ErrRecoveryBinding) {
+			if errors.Is(err, hmesync.ErrSyncUnauthorized) {
+				s.setRecoveryStatus(p.ID, "disconnected", err.Error())
 				return
 			}
+			if errors.Is(err, hmesync.ErrRecoveryBinding) {
+				if len(activeSources) > 1 {
+					// One account deleted or unsynced on the remote server must never
+					// block dual-channel recovery for the remaining healthy accounts.
+					validCount := 0
+					for _, src := range activeSources {
+						if ctx.Err() != nil {
+							return
+						}
+						probeCtx, probeCancel := context.WithTimeout(ctx, 2*time.Second)
+						probeJob, probeErr := client.Wait(probeCtx, p.URL, p.Token, p.ID, []string{src})
+						probeCancel()
+						if errors.Is(probeErr, hmesync.ErrRecoveryBinding) {
+							skippedUntil[src] = time.Now().Add(5 * time.Minute)
+							continue
+						}
+						validCount++
+						if probeErr == nil && probeJob != nil {
+							if !s.processRecoveryJob(ctx, client, p, *probeJob) {
+								return
+							}
+						}
+					}
+					if validCount > 0 {
+						failures = 0
+						continue
+					}
+				}
+				s.setRecoveryStatus(p.ID, "disconnected", err.Error())
+				if !waitRecovery(ctx, time.Minute) {
+					return
+				}
+				continue
+			}
+			failures++
+			s.setRecoveryStatus(p.ID, "disconnected", err.Error())
 			if !waitRecovery(ctx, time.Duration(1<<min(failures, 6))*time.Second) {
 				return
 			}
@@ -179,32 +373,7 @@ func (s *Server) listenRecovery(ctx context.Context, p syncProfile) {
 			}
 			continue
 		}
-		s.setRecoveryStatus(p.ID, "recovering", "正在响应服务器请求，恢复 Apple 登录")
-		outcome := s.handleRecoveryJob(ctx, p, *job)
-		if ctx.Err() != nil {
-			return
-		}
-		ackCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		err = client.Complete(ackCtx, p.URL, p.Token, p.ID, *job, outcome)
-		cancel()
-		if err != nil {
-			s.setRecoveryStatus(p.ID, "disconnected", "恢复结果未获服务器确认，不重复提交登录")
-			if !waitRecovery(ctx, 30*time.Second) {
-				return
-			}
-			continue
-		}
-		message := "服务器登录已恢复"
-		switch outcome {
-		case "verification_required":
-			message = "Apple 要求人工验证，请打开同步窗口完成验证"
-		case "failed":
-			message = "登录恢复失败，等待服务器处理"
-		case "local_unavailable":
-			message = "本机账号离线或正在处理其他请求"
-		}
-		s.setRecoveryStatus(p.ID, outcome, message)
-		if !waitRecovery(ctx, time.Second) {
+		if !s.processRecoveryJob(ctx, client, p, *job) {
 			return
 		}
 	}
@@ -253,7 +422,20 @@ func (s *Server) handleRecoveryJob(ctx context.Context, p syncProfile, job hmesy
 	if !permitted || ctx.Err() != nil {
 		return "local_unavailable"
 	}
+	deadline := time.Now().Add(20 * time.Second)
 	status := s.accountStatus(account)
+	for (!status.Running || !status.Authenticated) && time.Now().Before(deadline) && ctx.Err() == nil {
+		account.mu.Lock()
+		launching := account.launching
+		account.mu.Unlock()
+		if !launching && !status.Running {
+			break
+		}
+		if !waitRecovery(ctx, 500*time.Millisecond) {
+			return "local_unavailable"
+		}
+		status = s.accountStatus(account)
+	}
 	if !status.Running || !status.Authenticated {
 		return "local_unavailable"
 	}

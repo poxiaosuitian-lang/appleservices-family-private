@@ -28,6 +28,7 @@ import (
 	"github.com/Laky-64/appleservices/internal/apppassword"
 	"github.com/Laky-64/appleservices/internal/backgroundexec"
 	"github.com/Laky-64/appleservices/internal/control"
+	"github.com/Laky-64/appleservices/internal/hmesync"
 	"github.com/Laky-64/appleservices/internal/itunesstatus"
 	"github.com/Laky-64/appleservices/internal/mailsetup"
 	"github.com/Laky-64/appleservices/nativeadi"
@@ -70,6 +71,7 @@ type Server struct {
 	standbyPush        map[string]*standbyAccountPush
 	newStandbyPush     func(aps.State) (standbyPushTransport, error)
 	respondStandbyPush func(context.Context, nativeadi.Config, string, string, int, string, bool) (string, error)
+	newRecoveryClient  func() recoveryClient
 }
 type Status struct {
 	PasswordRemembered   bool      `json:"password_remembered"`
@@ -319,6 +321,7 @@ func (s *Server) removeAccount(ctx context.Context, id string) control.Result {
 		s.accounts = append(s.accounts, &Account{ID: entry.ID, Name: entry.Name, AppleID: entry.AppleID, Dir: entry.Dir, CreatedAt: entry.CreatedAt})
 	}
 	s.accountsMu.Unlock()
+	s.pruneRemovedAccountRecovery(target.ID, hmesync.SourceID(target.AppleID))
 	if s.safeAccountDirToDelete(target.Dir) {
 		var removeErr error
 		for attempt := 0; attempt < 5; attempt++ {
