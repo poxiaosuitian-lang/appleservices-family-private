@@ -125,3 +125,21 @@ func TestValidateFamilyDetailsDoesNotInventNonMembership(t *testing.T) {
 		}
 	}
 }
+
+func TestSafeFamilyStatusIncludesSafeTitleAndRedactsEmail(t *testing.T) {
+	got := safeFamilyStatus(map[string]any{
+		"title":          "Already in Family",
+		"status-message": "View member details at any time in iCloud preferences.",
+	})
+	want := "title=Already in Family,status-message=View member details at any time in iCloud preferences."
+	if got != want {
+		t.Fatalf("safeFamilyStatus() = %q, want %q", got, want)
+	}
+	redacted := safeFamilyStatus(map[string]any{
+		"title":          "user@example.com is already in a family",
+		"status-message": "View member details at any time in iCloud preferences.",
+	})
+	if redacted != "status-message=View member details at any time in iCloud preferences." {
+		t.Fatalf("safeFamilyStatus() leaked email: %q", redacted)
+	}
+}

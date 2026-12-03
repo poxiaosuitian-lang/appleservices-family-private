@@ -2215,8 +2215,8 @@ func familyResponseError(values map[string]any) bool {
 }
 
 func safeFamilyStatus(values map[string]any) string {
-	parts := make([]string, 0, 2)
-	for _, key := range []string{"status", "status-message"} {
+	parts := make([]string, 0, 3)
+	for _, key := range []string{"status", "title", "status-message"} {
 		value, ok := values[key]
 		if !ok {
 			continue

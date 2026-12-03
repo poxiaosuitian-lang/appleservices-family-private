@@ -1383,8 +1383,14 @@ func run() (runErr error) {
 			if action == "family-add-self" {
 				// The mutation runs under the organizer's identity; return a fresh
 				// target-side view so the UI never treats an invitation or one-sided
-				// response as completed membership.
+				// response as completed membership. Ephemeral FamilyKit auth can
+				// rotate the target's cached iCloud token, so refresh once on HTTP 401.
 				output, execErr = runFamilyHelper(queryCtx, helper, []string{"-dir", *dir, "-safe-json"}, nil)
+				if execErr != nil && strings.Contains(output, "HTTP 401") {
+					if renewed := renew(); renewed.OK {
+						output, execErr = runFamilyHelper(queryCtx, helper, []string{"-dir", *dir, "-safe-json"}, nil)
+					}
+				}
 				if execErr != nil {
 					return control.Result{Message: "家庭已提交，但目标账号回读未完成：" + lastNonEmptyLine(output), Stage: "family-readback"}
 				}
@@ -1398,6 +1404,11 @@ func run() (runErr error) {
 			}
 			if action == "family-add-self" && family.StorageKnown && family.StorageAvailable && !family.StorageParticipating {
 				output, execErr = runFamilyHelper(queryCtx, helper, []string{"-dir", *dir, "-join-shared-storage", "-safe-json"}, nil)
+				if execErr != nil && strings.Contains(output, "HTTP 401") {
+					if renewed := renew(); renewed.OK {
+						output, execErr = runFamilyHelper(queryCtx, helper, []string{"-dir", *dir, "-join-shared-storage", "-safe-json"}, nil)
+					}
+				}
 				if execErr != nil {
 					return control.Result{Message: "家庭成员已加入，但共享储存加入未完成：" + lastNonEmptyLine(output), Stage: "family-storage", Family: family}
 				}
