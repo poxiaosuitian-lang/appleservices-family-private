@@ -63,7 +63,7 @@ func run() (runErr error) {
 	adiLibrary := flag.String("adi-dll", "./.cache/openbubbles-store/rust_lib_bluebubbles.dll", "verified OpenBubbles 1.18.800.0 native module path")
 	python := flag.String("python", "python", "64-bit Python executable for the native ADI bridge")
 	background := flag.Bool("background", false, "keep running with closed stdin; never approve requests or log generated codes")
-	refreshEvery := flag.Duration("refresh-every", 10*time.Minute, "refresh account authentication, registration and device status at this interval")
+	refreshEvery := flag.Duration("refresh-every", 30*time.Minute, "refresh account authentication, registration and device status at this interval")
 	controlAPI := flag.Bool("control-api", false, "enable authenticated local dashboard control")
 	guiAuth := flag.Bool("gui-auth", false, "complete initial SMS verification through the dashboard")
 	resumeSession := flag.Bool("resume-session", false, "restore the account-bound GSA and accepted iCloud sessions without a password")
@@ -666,6 +666,12 @@ func run() (runErr error) {
 		return renewed, err
 	}
 	renew := func() control.Result {
+		if status.State == "account_disabled" {
+			return control.Result{Stage: "account-disabled", Message: "该 Apple 账户已被停用，后台已暂停自动续期，请前往 iforgot.apple.com 处理"}
+		}
+		if status.State == "account_locked" {
+			return control.Result{Stage: "account-locked", Message: "该 Apple 账户已被锁定，后台已暂停自动续期，请前往 iforgot.apple.com 解锁"}
+		}
 		if status.VerificationRequired {
 			return control.Result{Stage: "verification-required", Message: "需要完成账号验证或重新连接，后台不会自动重复申请验证码"}
 		}
@@ -680,6 +686,25 @@ func run() (runErr error) {
 		deviceExpired := errors.Is(err, errDeviceSessionExpired)
 		if err != nil && !deviceExpired {
 			previousState := status.State
+			if terminal := accountTerminalState(err); terminal != "" {
+				renewalRecovery.stop()
+				refresh.Stop()
+				reconnect.blocked = true
+				status.State = terminal
+				status.Authenticated = false
+				status.VerificationRequired = true
+				if panel != nil {
+					panel.SetReady(false)
+				}
+				if previousState != status.State {
+					fmt.Fprintf(os.Stderr, "Renewal state=%s error=%s\n", status.State, renewalDiagnostic(err))
+				}
+				status.save(*dir)
+				if terminal == "account_locked" {
+					return control.Result{Stage: "account-locked", Message: "该 Apple 账户已因安全原因被锁定，后台已停止自动续期，请前往 iforgot.apple.com 解锁"}
+				}
+				return control.Result{Stage: "account-disabled", Message: "该 Apple 账户已被 Apple 停用，后台已停止自动续期，请前往 iforgot.apple.com 申请恢复"}
+			}
 			status.State = "refresh_failed"
 			renewalRecovery.afterFailure(err, reconnect.retryAt)
 			if errors.Is(err, errVerificationRequired) || reconnect.blocked || reconnect.recovering || sessionAuthenticationRejected(err) {

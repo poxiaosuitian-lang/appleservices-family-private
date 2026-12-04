@@ -1358,7 +1358,7 @@ func lastProcessError(path string) string {
 			return "Apple 登录服务暂时不可用（HTTP 503），请稍后重新连接"
 		case strings.Contains(line, "saved login session cannot be restored"), strings.Contains(line, "saved device session was not accepted"), strings.Contains(line, "saved iCloud session was not accepted"), strings.Contains(line, "saved login session is incomplete"):
 			return "Apple 已保存会话失效，请输入当前账号密码重新连接"
-		case strings.Contains(line, "ec=-20755") || strings.Contains(line, "This Apple Account is not active") || strings.Contains(line, "Your account is disabled"):
+		case strings.Contains(line, "ec=-20755") || strings.Contains(line, "ec=-20970") || strings.Contains(line, "This Apple Account is not active") || strings.Contains(line, "Your account is disabled"):
 			return "该 Apple 账户已被 Apple 风控停用（账户当前未处于激活状态），请前往 iforgot.apple.com 申请恢复访问权限"
 		case strings.Contains(line, "ec=-20209") || strings.Contains(line, "locked for security"):
 			return "该 Apple 账户已因安全原因被锁定，请前往 iforgot.apple.com 解锁后再重新连接"
@@ -1406,6 +1406,23 @@ func (s *Server) setMessage(account *Account, message string) {
 	account.mu.Unlock()
 }
 
+func (s *Server) accountBlockedFromAutoResume(account *Account) bool {
+	if account == nil || account.Dir == "" {
+		return false
+	}
+	st := s.readStatusFrom(account.Dir)
+	if st.State == "account_disabled" || st.State == "account_locked" {
+		return true
+	}
+	if st.State == "failed" {
+		detail := lastProcessError(filepath.Join(account.Dir, "daemon.err.log"))
+		if strings.Contains(detail, "已被 Apple 风控停用") || strings.Contains(detail, "因安全原因被锁定") {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) Bootstrap(ctx context.Context, appleID, password string, resumeAccounts bool) {
 	go s.runRecoveryListeners(ctx)
 	go s.runStandbyPushListeners(ctx)
@@ -1426,16 +1443,24 @@ func (s *Server) Bootstrap(ctx context.Context, appleID, password string, resume
 		s.accountsMu.Lock()
 		accounts := append([]*Account(nil), s.accounts...)
 		s.accountsMu.Unlock()
+		started := 0
 		for _, account := range accounts {
 			if ctx.Err() != nil || s.accountStatus(account).Running || !savedLoginReady(account.Dir, account.AppleID) {
 				continue
 			}
-			if s.readStatusFrom(account.Dir).State == "failed" {
-				detail := lastProcessError(filepath.Join(account.Dir, "daemon.err.log"))
-				if strings.Contains(detail, "已被 Apple 风控停用") || strings.Contains(detail, "因安全原因被锁定") {
-					continue
+			if s.accountBlockedFromAutoResume(account) {
+				continue
+			}
+			if started > 0 {
+				timer := time.NewTimer(2 * time.Second)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
 				}
 			}
+			started++
 			result := s.startSavedAccount(ctx, account)
 			if !result.OK && result.Message != "正在启动，请稍等" {
 				s.setMessage(account, result.Message)

@@ -18,6 +18,8 @@ import (
 	"howett.net/plist"
 )
 
+const twoFactorRequestTimeout = 30 * time.Second
+
 // SecondFactorError exposes only actionable status fields, never Apple's raw
 // message, phone number, tokens, or security code.
 type SecondFactorError struct {
@@ -175,7 +177,7 @@ func (c *Client) RequestTrustedDeviceCode(dsid, idmsToken string) error {
 		http.Headers(headers),
 		http.Transport(c.twoFactorTransport()),
 		http.CookieJar(c.cookieJar),
-		http.Timeout(10*time.Second),
+		http.Timeout(twoFactorRequestTimeout),
 	)
 	if err != nil {
 		return fmt.Errorf("gsa: request trusted-device code: %w", err)
@@ -198,7 +200,7 @@ func (c *Client) SubmitTrustedDeviceCode(dsid, idmsToken, code string) error {
 		http.Headers(headers),
 		http.Transport(c.twoFactorTransport()),
 		http.CookieJar(c.cookieJar),
-		http.Timeout(10*time.Second),
+		http.Timeout(twoFactorRequestTimeout),
 	)
 	if err != nil {
 		return fmt.Errorf("gsa: submit trusted-device code: %w", err)
@@ -269,7 +271,7 @@ func (c *Client) fetchTrustedPhoneID(dsid, idmsToken string) (int, error) {
 		http.Headers(headers),
 		http.Transport(c.twoFactorTransport()),
 		http.CookieJar(c.cookieJar),
-		http.Timeout(10*time.Second),
+		http.Timeout(twoFactorRequestTimeout),
 	)
 	if err != nil && (result == nil || result.StatusCode == 200 || result.StatusCode == 201) {
 		return 0, fmt.Errorf("gsa: fetch boot_args page: %w", err)
@@ -353,7 +355,7 @@ func (c *Client) RequestSMSCodeForPhone(dsid, idmsToken string, phoneID int) err
 		http.Body(body),
 		http.Transport(c.twoFactorTransport()),
 		http.CookieJar(c.cookieJar),
-		http.Timeout(10*time.Second),
+		http.Timeout(twoFactorRequestTimeout),
 	)
 	if result != nil {
 		if traceErr := traceTwoFactorResponse("sms-request", result.StatusCode, result.Headers, result.Body); traceErr != nil {
@@ -405,7 +407,7 @@ func (c *Client) SubmitSMSCode(dsid, idmsToken, code string) error {
 		http.Body(body),
 		http.Transport(c.twoFactorTransport()),
 		http.CookieJar(c.cookieJar),
-		http.Timeout(10*time.Second),
+		http.Timeout(twoFactorRequestTimeout),
 	)
 	if err != nil {
 		return fmt.Errorf("gsa: submit sms code: %w", err)

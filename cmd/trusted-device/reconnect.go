@@ -226,6 +226,24 @@ func (g *reconnectGate) allow(err error, password string) bool {
 	return true
 }
 
+// accountTerminalState classifies permanent Apple account states where
+// automatic background renewal must stop until the account owner resolves
+// the restriction on iforgot.apple.com.
+func accountTerminalState(err error) string {
+	var auth *gsa.AuthenticationError
+	if !errors.As(err, &auth) {
+		return ""
+	}
+	switch auth.Code {
+	case -20755, -20970:
+		return "account_disabled"
+	case -20209:
+		return "account_locked"
+	default:
+		return ""
+	}
+}
+
 // Log only error classes and numeric response codes, including wrapped GSA errors.
 func renewalDiagnostic(err error) string {
 	var response interface{ HTTPStatusCode() int }

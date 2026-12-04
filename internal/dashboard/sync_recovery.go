@@ -248,7 +248,7 @@ func (s *Server) recoverySourcesForProfile(p syncProfile) []string {
 	sources := make([]string, 0, len(p.RecoverySources))
 	for id, source := range p.RecoverySources {
 		acc := s.lookup(id)
-		if acc == nil || hmesync.SourceID(acc.AppleID) != source || seen[source] {
+		if acc == nil || hmesync.SourceID(acc.AppleID) != source || seen[source] || s.accountBlockedFromAutoResume(acc) {
 			continue
 		}
 		seen[source] = true

@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/Laky-64/appleservices/internal/control"
+	"github.com/Laky-64/appleservices/internal/hmesync"
 )
 
 func TestDashboardRejectsCrossOriginAndMissingCapability(t *testing.T) {
@@ -248,6 +249,11 @@ func TestLastProcessErrorMapsDeactivatedAndLockedAccountsWithoutExposingLog(t *t
 			forbidden: []string{"-20755", "not active", "trusted-device"},
 		},
 		{
+			line:      "trusted-device: gsa: init rejected (ec=-20970)",
+			wantSub:   "已被 Apple 风控停用",
+			forbidden: []string{"-20970", "trusted-device"},
+		},
+		{
 			line:      "trusted-device: gsa: complete rejected (ec=-20209) — server said: This Apple Account has been locked for security reasons.",
 			wantSub:   "因安全原因被锁定",
 			forbidden: []string{"-20209", "locked for security", "trusted-device"},
@@ -380,5 +386,55 @@ func TestReconnectRejectsDifferentAccountBeforeStartingWorker(t *testing.T) {
 	entries, _ := os.ReadDir(a.Dir)
 	if len(entries) != 0 {
 		t.Fatal("rejected login changed account state")
+	}
+}
+
+func TestAccountBlockedFromAutoResumeAndRecoveryExcludesRestrictedAccounts(t *testing.T) {
+	healthyDir := t.TempDir()
+	disabledStateDir := t.TempDir()
+	lockedStateDir := t.TempDir()
+	failed20970Dir := t.TempDir()
+
+	writeState := func(dir, state string) {
+		raw, _ := json.Marshal(Status{State: state})
+		if err := os.WriteFile(filepath.Join(dir, "runtime.json"), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeState(healthyDir, "stopped")
+	writeState(disabledStateDir, "account_disabled")
+	writeState(lockedStateDir, "account_locked")
+	writeState(failed20970Dir, "failed")
+	if err := os.WriteFile(filepath.Join(failed20970Dir, "daemon.err.log"), []byte("trusted-device: gsa: init rejected (ec=-20970)\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	healthy := &Account{ID: "01-account", AppleID: "healthy@example.test", Dir: healthyDir}
+	disabled := &Account{ID: "02-account", AppleID: "disabled@example.test", Dir: disabledStateDir}
+	locked := &Account{ID: "03-account", AppleID: "locked@example.test", Dir: lockedStateDir}
+	failed20970 := &Account{ID: "04-account", AppleID: "failed@example.test", Dir: failed20970Dir}
+	s := &Server{accounts: []*Account{healthy, disabled, locked, failed20970}}
+
+	if s.accountBlockedFromAutoResume(healthy) {
+		t.Fatal("healthy stopped account was blocked from auto-resume")
+	}
+	for _, restricted := range []*Account{disabled, locked, failed20970} {
+		if !s.accountBlockedFromAutoResume(restricted) {
+			t.Fatalf("restricted account %s was not blocked from auto-resume", restricted.ID)
+		}
+	}
+
+	profile := syncProfile{
+		RecoverySources: map[string]string{
+			healthy.ID:     hmesync.SourceID(healthy.AppleID),
+			disabled.ID:    hmesync.SourceID(disabled.AppleID),
+			locked.ID:      hmesync.SourceID(locked.AppleID),
+			failed20970.ID: hmesync.SourceID(failed20970.AppleID),
+		},
+	}
+	sources := s.recoverySourcesForProfile(profile)
+	want := hmesync.SourceID(healthy.AppleID)
+	if len(sources) != 1 || sources[0] != want {
+		t.Fatalf("recoverySourcesForProfile returned %v, want [%s]", sources, want)
 	}
 }

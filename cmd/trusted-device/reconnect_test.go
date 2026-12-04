@@ -349,3 +349,22 @@ func TestStartupResumeAutomaticallyReauthenticatesExpiredDeviceSession(t *testin
 		}
 	})
 }
+
+func TestAccountTerminalStateClassifiesDisabledAndLocked(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{nil, ""},
+		{errors.New("network timeout"), ""},
+		{&gsa.AuthenticationError{Code: -20101}, ""},
+		{&gsa.AuthenticationError{HTTPStatus: 503}, ""},
+		{&gsa.AuthenticationError{Code: -20755}, "account_disabled"},
+		{fmt.Errorf("wrapped: %w", &gsa.AuthenticationError{Code: -20970}), "account_disabled"},
+		{&gsa.AuthenticationError{Code: -20209}, "account_locked"},
+	} {
+		if got := accountTerminalState(tc.err); got != tc.want {
+			t.Fatalf("accountTerminalState(%v) = %q, want %q", tc.err, got, tc.want)
+		}
+	}
+}
