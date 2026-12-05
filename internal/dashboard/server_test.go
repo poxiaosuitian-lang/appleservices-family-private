@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Laky-64/appleservices/internal/control"
 	"github.com/Laky-64/appleservices/internal/hmesync"
@@ -436,5 +437,17 @@ func TestAccountBlockedFromAutoResumeAndRecoveryExcludesRestrictedAccounts(t *te
 	want := hmesync.SourceID(healthy.AppleID)
 	if len(sources) != 1 || sources[0] != want {
 		t.Fatalf("recoverySourcesForProfile returned %v, want [%s]", sources, want)
+	}
+}
+
+func TestWorkerRefreshEveryDefaultsToTwoHoursAndRespectsConfig(t *testing.T) {
+	if got := (&Server{}).workerRefreshEvery(); got != 2*time.Hour {
+		t.Fatalf("default workerRefreshEvery() = %v, want 2h", got)
+	}
+	if got := (&Server{config: Config{RefreshEvery: 10 * time.Second}}).workerRefreshEvery(); got != 2*time.Hour {
+		t.Fatalf("sub-minute workerRefreshEvery() = %v, want 2h", got)
+	}
+	if got := (&Server{config: Config{RefreshEvery: 4 * time.Hour}}).workerRefreshEvery(); got != 4*time.Hour {
+		t.Fatalf("configured workerRefreshEvery() = %v, want 4h", got)
 	}
 }

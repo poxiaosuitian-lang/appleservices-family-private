@@ -953,7 +953,9 @@ function render(view) {
 
   $('authState').textContent = status.state === 'account_disabled' ? '账户已停用' : status.state === 'account_locked' ? '账户已锁定' : partial ? '仅 iCloud 已认证' : online ? '已认证' : reconnectRequired ? '需重连' : waiting ? '等待验证' : starting ? '认证中' : '未登录';
   $('pushState').textContent = status.push_connected ? '已连接' : status.push_issue === 'reconnecting' ? '重连中' : '未连接';
-  $('renewState').textContent = accountRestricted ? '已暂停' : online ? '每 30 分钟' : activated ? '按需验证' : '等待登录';
+  const refreshMins = Number(view.refresh_interval_minutes) || 120;
+  const refreshLabel = refreshMins >= 60 && refreshMins % 60 === 0 ? `每 ${refreshMins / 60} 小时` : `每 ${refreshMins} 分钟`;
+  $('renewState').textContent = accountRestricted ? '已暂停' : online ? refreshLabel : activated ? '按需验证' : '等待登录';
   for (const [id, active] of [['authDot', online && !partial], ['pushDot', status.push_connected], ['renewDot', online]]) $(id).classList.toggle('active', !!active);
 
   $('accountTag').hidden = !view.account;

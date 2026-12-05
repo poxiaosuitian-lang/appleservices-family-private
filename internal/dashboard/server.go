@@ -37,10 +37,13 @@ import (
 //go:embed web/*
 var assets embed.FS
 
+const DefaultRefreshEvery = 2 * time.Hour
+
 type Config struct {
 	Dir, Worker, Library, Python, MacPushSetup string
 	Port                                       int
 	AutoApproveRequests                        bool
+	RefreshEvery                               time.Duration
 }
 type Server struct {
 	config    Config
@@ -127,6 +130,7 @@ type view struct {
 	HideMyEmailAvailable         bool                            `json:"hide_my_email_available"`
 	ActivationReady              bool                            `json:"activation_ready"`
 	AutoApproveRequests          bool                            `json:"auto_approve_requests"`
+	RefreshIntervalMinutes       int                             `json:"refresh_interval_minutes,omitempty"`
 }
 type credentials struct {
 	RememberPassword *bool  `json:"remember_password,omitempty"`
@@ -1064,7 +1068,7 @@ func (s *Server) snapshotFor(ctx context.Context, id string) view {
 	if account == nil && id == "" && len(accounts) > 0 && filepath.Clean(accounts[0].Dir) != filepath.Clean(s.config.Dir) {
 		account, dir = accounts[0], accounts[0].Dir
 	}
-	result := view{Status: s.readStatusFrom(dir), Devices: []control.Device{}, AutoApproveRequests: s.config.AutoApproveRequests}
+	result := view{Status: s.readStatusFrom(dir), Devices: []control.Device{}, AutoApproveRequests: s.config.AutoApproveRequests, RefreshIntervalMinutes: int(s.workerRefreshEvery() / time.Minute)}
 	if account == nil {
 		s.mu.Lock()
 		result.Launching, result.Message = s.launching, s.message
@@ -1197,6 +1201,13 @@ func (s *Server) startInMode(ctx context.Context, dir string, creds credentials,
 	return s.startInModeInternal(ctx, dir, creds, account, resume, allowAutoActivate)
 }
 
+func (s *Server) workerRefreshEvery() time.Duration {
+	if s.config.RefreshEvery >= time.Minute {
+		return s.config.RefreshEvery
+	}
+	return DefaultRefreshEvery
+}
+
 func (s *Server) startInModeInternal(ctx context.Context, dir string, creds credentials, account *Account, resume bool, allowAutoActivate bool) control.Result {
 	defer func() { creds.Password = "" }()
 	if !s.launchMu.TryLock() {
@@ -1260,7 +1271,7 @@ func (s *Server) startInModeInternal(ctx context.Context, dir string, creds cred
 		return control.Result{Message: "无法创建运行日志"}
 	}
 	defer diagnostic.Close()
-	command := exec.Command(s.config.Worker, "-native-adi", "-background", "-control-api", "-gui-auth", "-dir", dir, "-adi-dll", s.config.Library, "-python", s.config.Python)
+	command := exec.Command(s.config.Worker, "-native-adi", "-background", "-control-api", "-gui-auth", "-dir", dir, "-adi-dll", s.config.Library, "-python", s.config.Python, "-refresh-every", s.workerRefreshEvery().String())
 	command.Args = append(command.Args, "-twofactor", creds.TwoFactor)
 	if creds.RememberPassword != nil {
 		if *creds.RememberPassword {

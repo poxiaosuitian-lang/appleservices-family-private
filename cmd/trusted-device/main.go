@@ -63,7 +63,7 @@ func run() (runErr error) {
 	adiLibrary := flag.String("adi-dll", "./.cache/openbubbles-store/rust_lib_bluebubbles.dll", "verified OpenBubbles 1.18.800.0 native module path")
 	python := flag.String("python", "python", "64-bit Python executable for the native ADI bridge")
 	background := flag.Bool("background", false, "keep running with closed stdin; never approve requests or log generated codes")
-	refreshEvery := flag.Duration("refresh-every", 30*time.Minute, "refresh account authentication, registration and device status at this interval")
+	refreshEvery := flag.Duration("refresh-every", 2*time.Hour, "refresh account authentication, registration and device status at this interval")
 	controlAPI := flag.Bool("control-api", false, "enable authenticated local dashboard control")
 	guiAuth := flag.Bool("gui-auth", false, "complete initial SMS verification through the dashboard")
 	resumeSession := flag.Bool("resume-session", false, "restore the account-bound GSA and accepted iCloud sessions without a password")
