@@ -156,7 +156,7 @@ func run() error {
 		return fmt.Errorf("APS token unavailable")
 	}
 	library, _ := filepath.Abs(".cache/openbubbles-store/rust_lib_bluebubbles.dll")
-	native, err := nativeadi.NewClient(nativeadi.Config{LibraryPath: library, ProfileDir: profile, Python: "python", Identifier: device.Identifier, Serial: device.SerialNumber, PushToken: hardware.Push.Token})
+	native, err := nativeadi.NewClient(nativeadi.Config{LibraryPath: library, ProfileDir: profile, Python: "python", Identifier: device.Identifier, Serial: device.SerialNumber, PushToken: hardware.Push.Token, Model: device.Model, BoardID: device.BoardID})
 	if err != nil {
 		return err
 	}

@@ -40,7 +40,9 @@ func localDeviceConfig(account *Account) (nativeadi.Config, error) {
 		OSConfig struct {
 			DeviceID string `plist:"device_id"`
 			Inner    struct {
-				Serial string `plist:"platform_serial_number"`
+				Serial   string `plist:"platform_serial_number"`
+				Model    string `plist:"product_name"`
+				BoardID  string `plist:"board_id"`
 			} `plist:"inner"`
 		} `plist:"os_config"`
 		Push struct {
@@ -56,6 +58,12 @@ func localDeviceConfig(account *Account) (nativeadi.Config, error) {
 		hardware.OSConfig.Inner.Serial != device.SerialNumber || len(hardware.Push.Token) != 32 {
 		return config, errors.New("本机 Mac 身份与该账号的设备不一致")
 	}
+	// Accounts with a per-account Mac model must match the saved hardware on
+	// model and board too; identities without those fields predate them.
+	if (device.Model != "" && hardware.OSConfig.Inner.Model != device.Model) ||
+		(device.BoardID != "" && hardware.OSConfig.Inner.BoardID != device.BoardID) {
+		return config, errors.New("本机 Mac 机型与该账号的设备不一致")
+	}
 	var provisioned struct {
 		Identifier []byte `plist:"keychain_identifier"`
 	}
@@ -68,6 +76,7 @@ func localDeviceConfig(account *Account) (nativeadi.Config, error) {
 	}
 	config.ProfileDir, config.Identifier = profile, device.Identifier
 	config.Serial, config.PushToken = device.SerialNumber, hardware.Push.Token
+	config.Model, config.BoardID = device.Model, device.BoardID
 	return config, nil
 }
 

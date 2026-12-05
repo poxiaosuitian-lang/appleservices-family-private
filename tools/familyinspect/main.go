@@ -518,7 +518,7 @@ func run() error {
 	library, _ := filepath.Abs(".cache/openbubbles-store/rust_lib_bluebubbles.dll")
 	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
 	defer cancel()
-	native, err := nativeadi.NewClient(nativeadi.Config{LibraryPath: library, ProfileDir: profile, Python: "python", Identifier: device.Identifier, Serial: device.SerialNumber, PushToken: hardware.Push.Token})
+	native, err := nativeadi.NewClient(nativeadi.Config{LibraryPath: library, ProfileDir: profile, Python: "python", Identifier: device.Identifier, Serial: device.SerialNumber, PushToken: hardware.Push.Token, Model: device.Model, BoardID: device.BoardID})
 	if err != nil {
 		return err
 	}
@@ -2052,7 +2052,7 @@ func localFamilyVerificationCode(targetDir string) (string, error) {
 		return "", errors.New("target local APS identity is unavailable")
 	}
 	library, _ := filepath.Abs(".cache/openbubbles-store/rust_lib_bluebubbles.dll")
-	client, err := nativeadi.NewClient(nativeadi.Config{LibraryPath: library, ProfileDir: profile, Python: "python", Identifier: device.Identifier, Serial: device.SerialNumber, PushToken: hardware.Push.Token})
+	client, err := nativeadi.NewClient(nativeadi.Config{LibraryPath: library, ProfileDir: profile, Python: "python", Identifier: device.Identifier, Serial: device.SerialNumber, PushToken: hardware.Push.Token, Model: device.Model, BoardID: device.BoardID})
 	if err != nil {
 		return "", err
 	}

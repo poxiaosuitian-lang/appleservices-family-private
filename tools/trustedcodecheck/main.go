@@ -49,7 +49,7 @@ func hardwareToken(path string) ([]byte, error) {
 }
 
 func native(ctx context.Context, library, profile string, device appleservices.Device, token []byte) (*nativeadi.Client, error) {
-	c, err := nativeadi.NewClient(nativeadi.Config{LibraryPath: library, ProfileDir: profile, Python: "python", Identifier: device.Identifier, Serial: device.SerialNumber, PushToken: token})
+	c, err := nativeadi.NewClient(nativeadi.Config{LibraryPath: library, ProfileDir: profile, Python: "python", Identifier: device.Identifier, Serial: device.SerialNumber, PushToken: token, Model: device.Model, BoardID: device.BoardID})
 	if err != nil {
 		return nil, err
 	}

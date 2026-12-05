@@ -33,6 +33,8 @@ type device struct {
 	Identifier       []byte
 	SerialNumber     string
 	ProvisioningBlob []byte
+	Model            string
+	BoardID          string
 }
 
 func main() {
@@ -70,7 +72,7 @@ func main() {
 	client, err := nativeadi.NewClient(nativeadi.Config{
 		LibraryPath: library, ProfileDir: filepath.Join(dir, "adi-cmp"),
 		Python: "python", Identifier: d.Identifier, Serial: d.SerialNumber,
-		PushToken: make([]byte, 32),
+		PushToken: make([]byte, 32), Model: d.Model, BoardID: d.BoardID,
 	})
 	if err != nil {
 		fmt.Println("native adi:", err)

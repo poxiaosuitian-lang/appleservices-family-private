@@ -81,9 +81,14 @@ class Provider:
         if not hardware_path.exists():
             mac_address=base64.b64decode(request['mac_address'],validate=True)
             if len(mac_address)!=6 or mac_address[0]&3!=2: raise RuntimeError('invalid synthetic network identity')
-            inner=b''.join([field(1,'MacBookPro15,1'),field(2,mac_address),
+            # Model/board come from the account's own identity when provided;
+            # identities created before per-account Mac models fall back to
+            # the historical default, which matches their saved serials.
+            model=request.get('model') or 'MacBookPro15,1'
+            board_id=request.get('board_id') or 'Mac-937A206F2EE63C01'
+            inner=b''.join([field(1,model),field(2,mac_address),
                            field(3,request['serial']),field(4,self.device_id),field(5,self.device_id),
-                           field(6,'Mac-937A206F2EE63C01'),field(7,'22C65')])
+                           field(6,board_id),field(7,'22C65')])
             encoded=b''.join([field(1,inner),field(2,'13.1'),varint(3<<3)+varint(1660),
                               field(4,self.device_id),field(5,'com.apple.iCloudHelper/282 CFNetwork/1408.0.4 Darwin/22.5.0'),field(6,'282')])
             config=b.handle(b.call(51,struct.pack('<i',len(encoded))+encoded),'JoinedOSConfig')

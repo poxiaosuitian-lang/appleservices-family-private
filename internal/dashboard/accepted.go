@@ -89,7 +89,7 @@ func (s *Server) acceptedStorageAction(parent context.Context, account *Account,
 	}
 	ctx, cancel := context.WithTimeout(parent, 45*time.Second)
 	defer cancel()
-	client, err := nativeadi.NewClient(nativeadi.Config{LibraryPath: s.config.Library, ProfileDir: profile, Python: s.config.Python, Identifier: device.Identifier, Serial: device.SerialNumber, PushToken: hardware.Push.Token})
+	client, err := nativeadi.NewClient(nativeadi.Config{LibraryPath: s.config.Library, ProfileDir: profile, Python: s.config.Python, Identifier: device.Identifier, Serial: device.SerialNumber, PushToken: hardware.Push.Token, Model: device.Model, BoardID: device.BoardID})
 	if err != nil {
 		return control.Result{Message: "无法加载账号 Mac 身份", Stage: "accepted-checkpoint"}
 	}

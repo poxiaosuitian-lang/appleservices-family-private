@@ -28,6 +28,11 @@ type Device struct {
 	Identifier       []byte
 	ProvisioningBlob []byte
 	SerialNumber     string `json:",omitempty"`
+	// Model and BoardID describe the account's diagnostic Mac identity. They
+	// are empty for identities created before per-account Mac models existed;
+	// consumers must fall back to their previous default in that case.
+	Model   string `json:",omitempty"`
+	BoardID string `json:",omitempty"`
 }
 
 type Session struct {

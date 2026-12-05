@@ -71,8 +71,13 @@ def main():
             def field(number, value):
                 raw = value.encode() if isinstance(value, str) else bytes(value)
                 return varint(number << 3 | 2) + varint(len(raw)) + raw
-            inner = b"".join([field(1, "MacBookPro15,1"), field(2, address), field(3, device["SerialNumber"]),
-                              field(4, device_id), field(5, device_id), field(6, "Mac-937A206F2EE63C01"), field(7, "22C65")])
+            # Model/board come from the account's own identity when present;
+            # identities created before per-account Mac models fall back to
+            # the historical default, which matches their saved serials.
+            model = device.get("Model") or "MacBookPro15,1"
+            board_id = device.get("BoardID") or "Mac-937A206F2EE63C01"
+            inner = b"".join([field(1, model), field(2, address), field(3, device["SerialNumber"]),
+                              field(4, device_id), field(5, device_id), field(6, board_id), field(7, "22C65")])
             encoded = b"".join([field(1, inner), field(2, "13.1"), varint(3 << 3) + varint(1660), field(4, device_id),
                                 field(5, "com.apple.iCloudHelper/282 CFNetwork/1408.0.4 Darwin/22.5.0"), field(6, "282")])
             config = b.handle(b.call(51, struct.pack("<i", len(encoded)) + encoded), "JoinedOSConfig")

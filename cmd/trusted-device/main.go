@@ -274,7 +274,8 @@ func run() (runErr error) {
 			return errors.New("could not resolve native ADI module path")
 		}
 		localADI, err = nativeadi.NewClient(nativeadi.Config{LibraryPath: library, ProfileDir: filepath.Join(*dir, "native-adi"),
-			Python: *python, Identifier: device.Identifier, Serial: serial, PushToken: push.State().Token})
+			Python: *python, Identifier: device.Identifier, Serial: serial, PushToken: push.State().Token,
+			Model: device.Model, BoardID: device.BoardID})
 		if err != nil {
 			return err
 		}

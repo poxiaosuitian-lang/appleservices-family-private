@@ -70,7 +70,8 @@ func Run(defaultProfile string) error {
 	}
 	library, _ := filepath.Abs(".cache/openbubbles-store/rust_lib_bluebubbles.dll")
 	client, err := nativeadi.NewClient(nativeadi.Config{LibraryPath: library, ProfileDir: nativeProfile,
-		Python: "python", Identifier: device.Identifier, Serial: device.SerialNumber, PushToken: hardware.Push.Token})
+		Python: "python", Identifier: device.Identifier, Serial: device.SerialNumber, PushToken: hardware.Push.Token,
+		Model: device.Model, BoardID: device.BoardID})
 	if err != nil {
 		return err
 	}
