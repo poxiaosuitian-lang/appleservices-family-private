@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"testing"
@@ -32,6 +33,20 @@ func syntheticState(t *testing.T) State {
 	return State{
 		CertificatePEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert}),
 		PrivateKeyPEM:  pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}),
+	}
+}
+
+func TestPushConnectionClosurePreservesSafeTransportKind(t *testing.T) {
+	left, right := net.Pipe()
+	client := &Client{connection: left, state: State{Token: bytes.Repeat([]byte{1}, 32)}}
+	defer client.Close()
+	right.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	err := client.Listen(ctx, func(Event) error { return nil })
+	var failure *ConnectionError
+	if !errors.As(err, &failure) || failure.TransportFailureKind() != "eof" || err.Error() != "aps: push connection ended" {
+		t.Fatalf("connection closure lost its safe classification: %v", err)
 	}
 }
 

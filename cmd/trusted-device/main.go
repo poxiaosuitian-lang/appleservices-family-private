@@ -192,6 +192,7 @@ func run() (runErr error) {
 	if err := status.save(*dir); err != nil {
 		return err
 	}
+	writeRuntimeDiagnostic(os.Stderr, time.Now(), fmt.Sprintf("Worker starting build=%s modified=%t go=%s", status.Build.Revision, status.Build.Modified, status.Build.GoVersion))
 	defer func() {
 		status.Running, status.PushConnected = false, false
 		status.Authenticated = false
@@ -698,7 +699,7 @@ func run() (runErr error) {
 					panel.SetReady(false)
 				}
 				if previousState != status.State {
-					fmt.Fprintf(os.Stderr, "Renewal state=%s error=%s\n", status.State, renewalDiagnostic(err))
+					writeRuntimeDiagnostic(os.Stderr, time.Now(), fmt.Sprintf("Renewal state=%s error=%s", status.State, renewalDiagnostic(err)))
 				}
 				status.save(*dir)
 				if terminal == "account_locked" {
@@ -730,7 +731,7 @@ func run() (runErr error) {
 			}
 			if previousState != status.State {
 				// Log the error class only. Apple response bodies may contain account data.
-				fmt.Fprintf(os.Stderr, "Renewal state=%s error=%s\n", status.State, renewalDiagnostic(err))
+				writeRuntimeDiagnostic(os.Stderr, time.Now(), fmt.Sprintf("Renewal state=%s error=%s", status.State, renewalDiagnostic(err)))
 			}
 			status.save(*dir)
 			if status.State == "auto_reconnecting" {
@@ -1861,7 +1862,7 @@ func run() (runErr error) {
 			if saveErr := status.save(*dir); saveErr != nil {
 				return saveErr
 			}
-			fmt.Fprintln(os.Stderr, "Push connection ended; retaining the authenticated session and retrying:", err)
+			writeRuntimeDiagnostic(os.Stderr, time.Now(), "Push connection ended; retaining the authenticated session and retrying: reason="+pushFailureKind(err))
 			scheduleReconnect()
 		case <-reconnectTick:
 			reconnectTick = nil
@@ -1894,7 +1895,7 @@ func run() (runErr error) {
 				status.PushReconnectCount++
 				reconnectDelay = 2 * time.Second
 				listen(push)
-				fmt.Fprintln(os.Stderr, "Push connection restored with the existing token; account session retained.")
+				writeRuntimeDiagnostic(os.Stderr, time.Now(), "Push connection restored with the existing token; account session retained.")
 			}
 			if err := status.save(*dir); err != nil {
 				return err
@@ -1928,16 +1929,16 @@ func run() (runErr error) {
 		case <-renewalRecovery.channel():
 			result := renew()
 			if result.OK {
-				fmt.Fprintln(os.Stderr, "Session restored after a temporary connection failure.")
+				writeRuntimeDiagnostic(os.Stderr, time.Now(), "Session restored after a temporary connection failure.")
 			}
 		case <-refresh.C:
 			result := renew()
 			if result.Stage == "device_identity_refresh_required" {
-				fmt.Println("iCloud session verified. Device management requires verification.")
+				writeRuntimeDiagnostic(os.Stdout, time.Now(), "iCloud session verified. Device management requires verification.")
 			} else if result.OK {
-				fmt.Printf("Session renewed. Device query succeeded: count=%d, installation_visible=%t.\n", status.DeviceCount, status.InstallationVisible)
+				writeRuntimeDiagnostic(os.Stdout, time.Now(), fmt.Sprintf("Session renewed. Device query succeeded: count=%d, installation_visible=%t.", status.DeviceCount, status.InstallationVisible))
 			} else {
-				fmt.Fprintf(os.Stderr, "Session renewal incomplete (state=%s).\n", status.State)
+				writeRuntimeDiagnostic(os.Stderr, time.Now(), fmt.Sprintf("Session renewal incomplete (state=%s).", status.State))
 			}
 		case event := <-events:
 			if event.Unsupported {

@@ -12,6 +12,7 @@ import (
 	"github.com/Laky-64/appleservices"
 	"github.com/Laky-64/appleservices/gsa"
 	"github.com/Laky-64/appleservices/icloud"
+	"github.com/Laky-64/appleservices/internal/buildinfo"
 	"github.com/Laky-64/appleservices/internal/control"
 )
 
@@ -132,27 +133,28 @@ func renewSessionMode(begin func() (maintainedLogin, error), accountID string, r
 }
 
 type runtimeStatus struct {
-	PasswordRemembered      bool      `json:"password_remembered"`
-	LocalVerification       string    `json:"local_verification,omitempty"`
-	PID                     int       `json:"pid"`
-	Running                 bool      `json:"running"`
-	PushConnected           bool      `json:"push_connected"`
-	Authenticated           bool      `json:"authenticated"`
-	VerificationRequired    bool      `json:"verification_required"`
-	State                   string    `json:"state"`
-	UpdatedAt               time.Time `json:"updated_at"`
-	LastRefreshAt           time.Time `json:"last_refresh_at"`
-	LastDeviceQueryAt       time.Time `json:"last_device_query_at"`
-	DeviceCount             int       `json:"device_count"`
-	InstallationVisible     bool      `json:"installation_visible"`
-	RefreshCount            int       `json:"refresh_count"`
-	PairingUnsupported      bool      `json:"pairing_unsupported"`
-	PairingState            string    `json:"pairing_state,omitempty"`
-	PushReconnectCount      int       `json:"push_reconnect_count"`
-	UnsupportedNoticeCount  int       `json:"unsupported_notice_count"`
-	LastUnsupportedNoticeAt time.Time `json:"last_unsupported_notice_at,omitempty"`
-	PushIssue               string    `json:"push_issue,omitempty"`
-	FailureStage            string    `json:"failure_stage,omitempty"`
+	Build                   buildinfo.Info `json:"build"`
+	PasswordRemembered      bool           `json:"password_remembered"`
+	LocalVerification       string         `json:"local_verification,omitempty"`
+	PID                     int            `json:"pid"`
+	Running                 bool           `json:"running"`
+	PushConnected           bool           `json:"push_connected"`
+	Authenticated           bool           `json:"authenticated"`
+	VerificationRequired    bool           `json:"verification_required"`
+	State                   string         `json:"state"`
+	UpdatedAt               time.Time      `json:"updated_at"`
+	LastRefreshAt           time.Time      `json:"last_refresh_at"`
+	LastDeviceQueryAt       time.Time      `json:"last_device_query_at"`
+	DeviceCount             int            `json:"device_count"`
+	InstallationVisible     bool           `json:"installation_visible"`
+	RefreshCount            int            `json:"refresh_count"`
+	PairingUnsupported      bool           `json:"pairing_unsupported"`
+	PairingState            string         `json:"pairing_state,omitempty"`
+	PushReconnectCount      int            `json:"push_reconnect_count"`
+	UnsupportedNoticeCount  int            `json:"unsupported_notice_count"`
+	LastUnsupportedNoticeAt time.Time      `json:"last_unsupported_notice_at,omitempty"`
+	PushIssue               string         `json:"push_issue,omitempty"`
+	FailureStage            string         `json:"failure_stage,omitempty"`
 }
 
 func (s *runtimeStatus) setDevices(devices []appleservices.AccountDevice, name string) {
@@ -189,6 +191,7 @@ func writeJSONFile(path string, value any) error {
 }
 
 func (s *runtimeStatus) save(dir string) error {
+	s.Build = buildinfo.Current()
 	s.UpdatedAt = time.Now().UTC()
 	if err := writeJSONFile(filepath.Join(dir, "runtime.json"), s); err != nil {
 		return errors.New("could not save local runtime status")

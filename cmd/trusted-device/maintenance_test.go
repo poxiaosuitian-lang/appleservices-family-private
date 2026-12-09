@@ -146,6 +146,9 @@ func TestRuntimeAndStopAreBoundToProcess(t *testing.T) {
 	if json.Unmarshal(data, &loaded) != nil || !loaded.InstallationVisible || loaded.DeviceCount != 1 {
 		t.Fatal("runtime record invalid")
 	}
+	if loaded.Build.Revision == "" || loaded.Build.GoVersion == "" {
+		t.Fatal("runtime record omitted process build metadata")
+	}
 	if err := writeJSONFile(filepath.Join(dir, "stop-request.json"), map[string]int{"pid": 456}); err != nil {
 		t.Fatal(err)
 	}

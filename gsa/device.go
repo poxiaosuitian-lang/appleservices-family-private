@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Laky-64/appleservices/internal/netdiag"
 	"howett.net/plist"
 )
 
@@ -26,6 +27,15 @@ type DeviceRequestError struct {
 	Code          int64
 	ServerMessage string
 	Transport     bool
+	transportKind string
+}
+
+// TransportFailureKind deliberately exposes no original transport error text.
+func (e *DeviceRequestError) TransportFailureKind() string {
+	if e.transportKind == "" {
+		return "unknown"
+	}
+	return e.transportKind
 }
 
 func (e *DeviceRequestError) Error() string {
@@ -75,7 +85,7 @@ func (c *Client) accountRequest(method, endpoint string, headers map[string]stri
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, &DeviceRequestError{Transport: true}
+		return nil, &DeviceRequestError{Transport: true, transportKind: netdiag.Kind(err)}
 	}
 	defer resp.Body.Close()
 	data, readErr := readAccountResponse(resp)

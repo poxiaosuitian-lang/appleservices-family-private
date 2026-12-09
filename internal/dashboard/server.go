@@ -27,6 +27,7 @@ import (
 	"github.com/Laky-64/appleservices/icloud"
 	"github.com/Laky-64/appleservices/internal/apppassword"
 	"github.com/Laky-64/appleservices/internal/backgroundexec"
+	"github.com/Laky-64/appleservices/internal/buildinfo"
 	"github.com/Laky-64/appleservices/internal/control"
 	"github.com/Laky-64/appleservices/internal/hmesync"
 	"github.com/Laky-64/appleservices/internal/itunesstatus"
@@ -77,27 +78,29 @@ type Server struct {
 	newRecoveryClient  func() recoveryClient
 }
 type Status struct {
-	PasswordRemembered   bool      `json:"password_remembered"`
-	LocalVerification    string    `json:"local_verification,omitempty"`
-	PID                  int       `json:"pid"`
-	Running              bool      `json:"running"`
-	PushConnected        bool      `json:"push_connected"`
-	Authenticated        bool      `json:"authenticated"`
-	VerificationRequired bool      `json:"verification_required"`
-	State                string    `json:"state"`
-	UpdatedAt            time.Time `json:"updated_at"`
-	LastRefreshAt        time.Time `json:"last_refresh_at"`
-	LastDeviceQueryAt    time.Time `json:"last_device_query_at"`
-	DeviceCount          int       `json:"device_count"`
-	InstallationVisible  bool      `json:"installation_visible"`
-	RefreshCount         int       `json:"refresh_count"`
-	PairingUnsupported   bool      `json:"pairing_unsupported"`
-	PairingState         string    `json:"pairing_state,omitempty"`
-	PushReconnectCount   int       `json:"push_reconnect_count"`
-	PushIssue            string    `json:"push_issue,omitempty"`
-	FailureStage         string    `json:"failure_stage,omitempty"`
+	Build                *buildinfo.Info `json:"build,omitempty"`
+	PasswordRemembered   bool            `json:"password_remembered"`
+	LocalVerification    string          `json:"local_verification,omitempty"`
+	PID                  int             `json:"pid"`
+	Running              bool            `json:"running"`
+	PushConnected        bool            `json:"push_connected"`
+	Authenticated        bool            `json:"authenticated"`
+	VerificationRequired bool            `json:"verification_required"`
+	State                string          `json:"state"`
+	UpdatedAt            time.Time       `json:"updated_at"`
+	LastRefreshAt        time.Time       `json:"last_refresh_at"`
+	LastDeviceQueryAt    time.Time       `json:"last_device_query_at"`
+	DeviceCount          int             `json:"device_count"`
+	InstallationVisible  bool            `json:"installation_visible"`
+	RefreshCount         int             `json:"refresh_count"`
+	PairingUnsupported   bool            `json:"pairing_unsupported"`
+	PairingState         string          `json:"pairing_state,omitempty"`
+	PushReconnectCount   int             `json:"push_reconnect_count"`
+	PushIssue            string          `json:"push_issue,omitempty"`
+	FailureStage         string          `json:"failure_stage,omitempty"`
 }
 type view struct {
+	Build                        buildinfo.Info                  `json:"build"`
 	SecurityQuestions            *icloud.SecurityQuestionsStatus `json:"security_questions,omitempty"`
 	AppPassword                  *apppassword.Status             `json:"app_password,omitempty"`
 	PrimaryMail                  *mailsetup.State                `json:"primary_mail,omitempty"`
@@ -1087,7 +1090,7 @@ func (s *Server) snapshotFor(ctx context.Context, id string) view {
 	if account == nil && id == "" && len(accounts) > 0 && filepath.Clean(accounts[0].Dir) != filepath.Clean(s.config.Dir) {
 		account, dir = accounts[0], accounts[0].Dir
 	}
-	result := view{Status: s.readStatusFrom(dir), Devices: []control.Device{}, AutoApproveRequests: s.config.AutoApproveRequests, RefreshIntervalMinutes: int(s.workerRefreshEvery() / time.Minute)}
+	result := view{Build: buildinfo.Current(), Status: s.readStatusFrom(dir), Devices: []control.Device{}, AutoApproveRequests: s.config.AutoApproveRequests, RefreshIntervalMinutes: int(s.workerRefreshEvery() / time.Minute)}
 	if account == nil {
 		s.mu.Lock()
 		result.Launching, result.Message = s.launching, s.message

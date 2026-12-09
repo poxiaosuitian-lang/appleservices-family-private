@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Laky-64/appleservices/gsa"
+	"github.com/Laky-64/appleservices/internal/netdiag"
 )
 
 // State requires an Apple-issued client push certificate and its matching key.
@@ -207,7 +208,7 @@ func (c *Client) Listen(ctx context.Context, handle func(Event) error) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return errors.New("aps: push connection ended")
+			return &ConnectionError{kind: netdiag.Kind(err)}
 		}
 		if message.command != 10 {
 			continue

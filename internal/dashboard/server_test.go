@@ -51,6 +51,21 @@ func TestDashboardRejectsCrossOriginAndMissingCapability(t *testing.T) {
 	}
 }
 
+func TestDashboardReportsItsBuildAndLeavesLegacyWorkerBuildUnknown(t *testing.T) {
+	server, err := New(Config{Dir: t.TempDir(), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.listener.Close()
+	result := server.snapshot(context.Background())
+	if result.Build.Revision == "" || result.Build.GoVersion == "" {
+		t.Fatal("dashboard build metadata was omitted")
+	}
+	if result.Status.Build != nil {
+		t.Fatal("dashboard inferred a worker version that was not reported")
+	}
+}
+
 func TestDashboardFiltersRuntimeSecretsAndBindsDaemonPID(t *testing.T) {
 	dir := t.TempDir()
 	executable, err := os.Executable()

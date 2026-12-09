@@ -255,6 +255,9 @@ func renewalDiagnostic(err error) string {
 	case errors.As(err, &auth):
 		return fmt.Sprintf("gsa http=%d code=%d", auth.HTTPStatus, auth.Code)
 	case errors.As(err, &device):
+		if device.Transport {
+			return "devices transport=" + device.TransportFailureKind()
+		}
 		return fmt.Sprintf("devices http=%d code=%d", device.HTTPStatus, device.Code)
 	case errors.As(err, &storage):
 		return fmt.Sprintf("storage http=%d", storage.HTTPStatus)
