@@ -198,17 +198,18 @@ func newAccountDir(root string, entries []*registryEntry) (id, dir string, err e
 	}
 	for index := 1; index <= 999; index++ {
 		candidate := fmt.Sprintf("%02d-account", index)
-		if !used[candidate] {
-			id = candidate
-			break
+		if used[candidate] {
+			continue
 		}
+		candidateDir := filepath.Join(accountsDir(root), candidate)
+		// Reserve the directory atomically. A previous failed registration or
+		// incomplete removal may have left state that is absent from the list.
+		if err := os.Mkdir(candidateDir, 0700); os.IsExist(err) {
+			continue
+		} else if err != nil {
+			return "", "", err
+		}
+		return candidate, candidateDir, nil
 	}
-	if id == "" {
-		return "", "", errors.New("账号数量已达上限")
-	}
-	dir = filepath.Join(accountsDir(root), id)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return "", "", err
-	}
-	return id, dir, nil
+	return "", "", errors.New("账号数量已达上限")
 }

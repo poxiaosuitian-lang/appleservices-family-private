@@ -1,8 +1,11 @@
 package gsa
 
 import (
+	"context"
 	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestParseProxyURL(t *testing.T) {
@@ -128,13 +131,49 @@ func TestApplyGlobalProxyDynamicToggle(t *testing.T) {
 		t.Fatalf("expected nil Proxy URL for socks5 (handled by DialContext), got %v", got)
 	}
 
-	// Clearing env disables proxy immediately.
+	// Clearing the application proxy restores the system environment proxy.
 	t.Setenv("APPLESERVICES_SOCKS_PROXY", "")
 	got, err = transport.Proxy(req)
 	if err != nil {
 		t.Fatalf("transport.Proxy error when cleared: %v", err)
 	}
-	if got != nil {
-		t.Fatalf("expected nil Proxy URL when disabled, got %v", got)
+	want, err := http.ProxyFromEnvironment(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if (got == nil) != (want == nil) || (got != nil && got.String() != want.String()) {
+		t.Fatal("clearing the application proxy did not restore environment routing")
+	}
+}
+
+func TestInvalidGlobalProxyDoesNotConnectDirectly(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	for _, invalid := range []string{"ftp://127.0.0.1:1080", "socks5://missing-port", "http://127.0.0.1:99999"} {
+		t.Run(invalid, func(t *testing.T) {
+			t.Setenv("APPLESERVICES_SOCKS_PROXY", invalid)
+			transport := &http.Transport{}
+			ApplyGlobalProxy(transport)
+			defer transport.CloseIdleConnections()
+			client := &http.Client{Transport: transport, Timeout: time.Second}
+			response, err := client.Get(server.URL)
+			if response != nil {
+				response.Body.Close()
+			}
+			if err == nil {
+				t.Error("invalid proxy silently allowed a direct HTTP request")
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			conn, err := transport.DialContext(ctx, "tcp", server.Listener.Addr().String())
+			if conn != nil {
+				conn.Close()
+			}
+			if err == nil {
+				t.Error("invalid proxy silently allowed a direct TCP connection")
+			}
+		})
 	}
 }

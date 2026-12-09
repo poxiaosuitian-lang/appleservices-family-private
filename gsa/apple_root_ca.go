@@ -133,7 +133,7 @@ func ApplyGlobalProxy(transport *http.Transport) {
 		}
 		u, err := ParseProxyURL(raw)
 		if err != nil || u == nil {
-			return nil, nil
+			return nil, err
 		}
 		if u.Scheme == "http" || u.Scheme == "https" {
 			return u, nil
@@ -143,7 +143,11 @@ func ApplyGlobalProxy(transport *http.Transport) {
 	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		raw := strings.TrimSpace(os.Getenv("APPLESERVICES_SOCKS_PROXY"))
 		if raw != "" {
-			if u, err := ParseProxyURL(raw); err == nil && u != nil && (u.Scheme == "socks5" || u.Scheme == "socks5h") {
+			u, err := ParseProxyURL(raw)
+			if err != nil {
+				return nil, err
+			}
+			if u != nil && (u.Scheme == "socks5" || u.Scheme == "socks5h") {
 				dialer, err := proxy.FromURL(u, baseDialer)
 				if err != nil {
 					return nil, err

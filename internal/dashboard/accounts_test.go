@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Laky-64/appleservices"
 	"github.com/Laky-64/appleservices/anisette"
@@ -185,7 +186,11 @@ func TestRemoveAccountDeletesPairedMacEnvironment(t *testing.T) {
 	if id1 == "" || id2 == "" {
 		t.Fatalf("failed to register test accounts: id1=%q id2=%q", id1, id2)
 	}
-	keepDir := server.lookup(id1).Dir
+	keep := server.lookup(id1)
+	keepDir := keep.Dir
+	keep.pending = &credentials{AppleID: keep.AppleID, Password: "test-only-password"}
+	keep.launching = true
+	keep.message = "pending operation"
 	deleteDir := server.lookup(id2).Dir
 
 	if server.safeAccountDirToDelete(root) || server.safeAccountDirToDelete(filepath.Join(root, "accounts")) {
@@ -204,5 +209,129 @@ func TestRemoveAccountDeletesPairedMacEnvironment(t *testing.T) {
 	}
 	if server.lookup(id2) != nil || len(server.accounts) != 1 {
 		t.Fatalf("removed account still present in registry: len=%d", len(server.accounts))
+	}
+	if got := server.lookup(id1); got != keep || got.pending == nil || !got.launching || got.message != "pending operation" {
+		t.Fatal("removing an account discarded another account's in-flight state")
+	}
+}
+
+func TestAddingAccountPreservesUnregisteredStateDirectory(t *testing.T) {
+	for _, name := range []string{"device.json", "session.json"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			server, err := New(Config{Dir: root, Worker: filepath.Join(root, "missing-worker.exe"), Port: 0})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer server.listener.Close()
+			orphan := filepath.Join(accountsDir(root), "01-account")
+			if err := os.MkdirAll(orphan, 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(orphan, name)
+			const saved = "existing account state"
+			if err := os.WriteFile(path, []byte(saved), 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, id := server.addAccount(context.Background(), credentials{AppleID: "fresh@example.test", Password: "pw"})
+			if data, err := os.ReadFile(path); err != nil || string(data) != saved {
+				t.Fatal("adding an account deleted or changed unregistered state")
+			}
+			if id != "02-account" || server.lookup(id).Dir == orphan {
+				t.Fatalf("new account reused an existing directory: id=%q", id)
+			}
+		})
+	}
+}
+
+func TestUnreadableRegistryBlocksAccountCreation(t *testing.T) {
+	root := t.TempDir()
+	const damaged = `{"accounts":[`
+	if err := os.WriteFile(registryPath(root), []byte(damaged), 0600); err != nil {
+		t.Fatal(err)
+	}
+	server, err := New(Config{Dir: root, Worker: filepath.Join(root, "missing-worker.exe"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.listener.Close()
+	if message := server.snapshot(context.Background()).Message; !strings.Contains(message, "账号列表") {
+		t.Error("unreadable registry was not surfaced in the dashboard")
+	}
+	if result := server.Start(context.Background(), credentials{AppleID: "fresh@example.test", Password: "pw"}); result.OK {
+		t.Error("unreadable registry allowed account creation")
+	}
+	if data, err := os.ReadFile(registryPath(root)); err != nil || string(data) != damaged {
+		t.Fatal("account creation overwrote a registry that could not be loaded")
+	}
+	if _, err := os.Stat(accountsDir(root)); !os.IsNotExist(err) {
+		t.Fatal("unreadable registry allowed creation of new account state")
+	}
+}
+
+func TestRemoveAccountPreservesConcurrentRegistryChanges(t *testing.T) {
+	for _, operation := range []string{"add", "remove"} {
+		t.Run(operation, func(t *testing.T) {
+			root := t.TempDir()
+			server, err := New(Config{Dir: root, Worker: filepath.Join(root, "missing-worker.exe"), Port: 0})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer server.listener.Close()
+			_, first := server.addAccount(context.Background(), credentials{AppleID: "first@example.test", Password: "pw"})
+			_, second := server.addAccount(context.Background(), credentials{AppleID: "second@example.test", Password: "pw"})
+			if first == "" || second == "" {
+				t.Fatal("could not register fixture accounts")
+			}
+			// Hold removal while its push listener finishes, so another registry
+			// mutation completes between the initial lookup and the final save.
+			stopping, stopped := make(chan struct{}), make(chan struct{})
+			server.standbyPush = map[string]*standbyAccountPush{
+				first: {cancel: func() { close(stopping) }, done: stopped},
+			}
+			released := false
+			defer func() {
+				if !released {
+					close(stopped)
+				}
+			}()
+			result := make(chan control.Result, 1)
+			go func() { result <- server.removeAccount(context.Background(), first) }()
+			select {
+			case <-stopping:
+			case <-time.After(5 * time.Second):
+				t.Fatal("removal did not reach push shutdown")
+			}
+			var added string
+			if operation == "add" {
+				_, added = server.addAccount(context.Background(), credentials{AppleID: "third@example.test", Password: "pw"})
+				if added == "" {
+					t.Fatal("concurrent addition failed")
+				}
+			} else if res := server.removeAccount(context.Background(), second); !res.OK {
+				t.Fatal("concurrent removal failed")
+			}
+			close(stopped)
+			released = true
+			select {
+			case res := <-result:
+				if !res.OK {
+					t.Fatal("first removal failed")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("removal did not finish")
+			}
+			entries, err := loadRegistry(root, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if operation == "add" {
+				if len(entries) != 2 || server.lookup(added) == nil || server.lookup(second) == nil {
+					t.Fatal("removal lost a concurrently added account")
+				}
+			} else if len(entries) != 0 || server.lookup(second) != nil {
+				t.Fatal("removal restored a concurrently removed account")
+			}
+		})
 	}
 }

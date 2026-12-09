@@ -234,6 +234,9 @@ func (s *Server) addAccount(ctx context.Context, creds credentials) (control.Res
 	if strings.TrimSpace(creds.AppleID) == "" || creds.Password == "" {
 		return control.Result{Message: "请输入 Apple 账户和密码"}, ""
 	}
+	if s.registryNote != "" {
+		return control.Result{Message: s.registryNote + "；修复后请重启面板"}, ""
+	}
 	s.accountsMu.Lock()
 	requested := strings.TrimSpace(creds.AppleID)
 	requestedName := strings.SplitN(requested, "@", 2)[0]
@@ -300,13 +303,11 @@ func (s *Server) safeAccountDirToDelete(dir string) bool {
 func (s *Server) removeAccount(ctx context.Context, id string) control.Result {
 	s.accountsMu.Lock()
 	var target *Account
-	remaining := make([]*registryEntry, 0, len(s.accounts))
 	for _, account := range s.accounts {
 		if account.ID == id {
 			target = account
-			continue
+			break
 		}
-		remaining = append(remaining, &registryEntry{ID: account.ID, Name: account.Name, AppleID: account.AppleID, Dir: account.Dir, CreatedAt: account.CreatedAt})
 	}
 	s.accountsMu.Unlock()
 	if target == nil {
@@ -316,14 +317,29 @@ func (s *Server) removeAccount(ctx context.Context, id string) control.Result {
 		return control.Result{Message: "请先停止该账号的后台"}
 	}
 	s.stopStandbyPush(target.ID)
+	// Shutdown can take seconds. Build the registry from the current list,
+	// and keep surviving Account objects so their pending operations remain.
+	s.accountsMu.Lock()
+	remaining := make([]*registryEntry, 0, len(s.accounts))
+	kept := make([]*Account, 0, len(s.accounts))
+	found := false
+	for _, account := range s.accounts {
+		if account == target {
+			found = true
+			continue
+		}
+		kept = append(kept, account)
+		remaining = append(remaining, &registryEntry{ID: account.ID, Name: account.Name, AppleID: account.AppleID, Dir: account.Dir, CreatedAt: account.CreatedAt})
+	}
+	if !found {
+		s.accountsMu.Unlock()
+		return control.Result{Message: "账号不存在"}
+	}
 	if err := saveRegistry(s.config.Dir, remaining); err != nil {
+		s.accountsMu.Unlock()
 		return control.Result{Message: "无法保存账号列表"}
 	}
-	s.accountsMu.Lock()
-	s.accounts = nil
-	for _, entry := range remaining {
-		s.accounts = append(s.accounts, &Account{ID: entry.ID, Name: entry.Name, AppleID: entry.AppleID, Dir: entry.Dir, CreatedAt: entry.CreatedAt})
-	}
+	s.accounts = kept
 	s.accountsMu.Unlock()
 	s.pruneRemovedAccountRecovery(target.ID, hmesync.SourceID(target.AppleID))
 	if s.safeAccountDirToDelete(target.Dir) {
@@ -1077,6 +1093,9 @@ func (s *Server) snapshotFor(ctx context.Context, id string) view {
 		account.mu.Lock()
 		result.Launching, result.Message = account.launching, account.message
 		account.mu.Unlock()
+	}
+	if result.Message == "" && s.registryNote != "" {
+		result.Message = s.registryNote
 	}
 	if !result.Launching && !result.Status.Running && result.Status.State == "failed" && result.Message == "" {
 		if detail := lastProcessError(filepath.Join(dir, "daemon.err.log")); detail != "" {
