@@ -9,14 +9,14 @@ var mingwLongjmpPattern = []byte{
 	0x19, 0x68, 0x44, 0xa9,
 }
 
-func prepareArchitectureLibrary(base, imageSize, imports uintptr) error {
+func prepareArchitectureLibrary(image peImage) error {
 	// Windows' SEH longjmp cannot unwind TCG-generated ARM64 frames. Redirect
 	// the import to the compatible implementation already present in the DLL.
-	longjmp, err := findImport(base, imageSize, imports, "api-ms-win-crt-private-l1-1-0.dll", "longjmp")
+	longjmp, err := image.findImport("api-ms-win-crt-private-l1-1-0.dll", "longjmp")
 	if err != nil {
 		return err
 	}
-	mingwLongjmp, err := findImagePattern(base, imageSize, mingwLongjmpPattern)
+	mingwLongjmp, err := image.findPattern(mingwLongjmpPattern)
 	if err != nil {
 		return fmt.Errorf("locate MinGW longjmp implementation: %w", err)
 	}

@@ -2,6 +2,6 @@
 
 package unicorn
 
-func prepareArchitectureLibrary(uintptr, uintptr, uintptr) error {
+func prepareArchitectureLibrary(peImage) error {
 	return nil
 }

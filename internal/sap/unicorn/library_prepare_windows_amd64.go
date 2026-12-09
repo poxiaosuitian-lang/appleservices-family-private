@@ -12,7 +12,6 @@ const (
 )
 
 var (
-	getCurrentProcess     = syscall.NewLazyDLL("kernel32.dll").NewProc("GetCurrentProcess")
 	flushInstructionCache = syscall.NewLazyDLL("kernel32.dll").NewProc("FlushInstructionCache")
 	virtualFree           = syscall.NewLazyDLL("kernel32.dll").NewProc("VirtualFree")
 	amd64LongjmpAddress   uintptr
@@ -36,8 +35,8 @@ var amd64Longjmp = []byte{
 	0x50, 0x48, 0x8b, 0x61, 0x10, 0x41, 0xff, 0xe3,
 }
 
-func prepareArchitectureLibrary(base, imageSize, imports uintptr) error {
-	longjmp, err := findImport(base, imageSize, imports, "msvcrt.dll", "longjmp")
+func prepareArchitectureLibrary(image peImage) error {
+	longjmp, err := image.findImport("msvcrt.dll", "longjmp")
 	if err != nil {
 		return err
 	}
@@ -70,7 +69,10 @@ func allocateAMD64Longjmp() (uintptr, error) {
 		_, _, _ = virtualFree.Call(address, 0, memRelease)
 	}
 
-	copy(unsafe.Slice((*byte)(unsafe.Pointer(address)), len(amd64Longjmp)), amd64Longjmp)
+	if err := writeNativeMemory(address, amd64Longjmp); err != nil {
+		release()
+		return 0, fmt.Errorf("write compatible longjmp: %w", err)
+	}
 
 	var oldProtection uint32
 	result, _, protectErr := virtualProtect.Call(

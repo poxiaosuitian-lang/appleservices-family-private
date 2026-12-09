@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,20 +35,28 @@ var (
 	virtualProtect       = syscall.NewLazyDLL("kernel32.dll").NewProc("VirtualProtect")
 )
 
+// RVAs stay relative to the validated image, including the import directory's
+// own bound. No unchecked address is dereferenced by Go.
+type peImage struct {
+	base, size, imports, importsSize uintptr
+}
+
 func prepareLibrary(handle syscall.Handle) error {
 	prepareLibraryMu.Lock()
 	defer prepareLibraryMu.Unlock()
 
-	base := uintptr(handle)
-	imageSize, imports, err := peImports(base)
+	image, err := peImports(uintptr(handle))
 	if err != nil {
 		return err
 	}
-	virtualAlloc, err := findImport(base, imageSize, imports, "kernel32.dll", "VirtualAlloc")
+	virtualAlloc, err := image.findImport("kernel32.dll", "VirtualAlloc")
 	if err != nil {
 		return err
 	}
-	currentVirtualAlloc := *(*uintptr)(unsafe.Pointer(virtualAlloc))
+	currentVirtualAlloc, err := readNativePointer(virtualAlloc)
+	if err != nil {
+		return err
+	}
 	if currentVirtualAlloc != virtualAllocHook {
 		known := originalVirtualAlloc.Load()
 		if known != 0 && known != currentVirtualAlloc {
@@ -60,111 +69,223 @@ func prepareLibrary(handle syscall.Handle) error {
 	} else if originalVirtualAlloc.Load() == 0 {
 		return errors.New("VirtualAlloc hook has no original function")
 	}
-	return prepareArchitectureLibrary(base, imageSize, imports)
+	return prepareArchitectureLibrary(image)
 }
 
-func peImports(base uintptr) (uintptr, uintptr, error) {
-	if readUint16(base) != 0x5a4d {
-		return 0, 0, errors.New("invalid DOS header")
+func peImports(base uintptr) (peImage, error) {
+	var image peImage
+	var dos [64]byte
+	if err := readNativeMemory(base, dos[:]); err != nil {
+		return image, err
 	}
-	nt := base + uintptr(readUint32(base+0x3c))
-	if readUint32(nt) != peSignature {
-		return 0, 0, errors.New("invalid PE header")
+	if binary.LittleEndian.Uint16(dos[:]) != 0x5a4d {
+		return image, errors.New("invalid DOS header")
 	}
-	optional := nt + peOptionalHeaderOffset
-	if readUint16(optional) != pe32PlusMagic {
-		return 0, 0, errors.New("Unicorn is not a 64-bit PE image")
+	ntRVA := uintptr(binary.LittleEndian.Uint32(dos[0x3c:]))
+	const requiredOptional = peDataDirectoryOffset + (peImportDirectory+1)*8
+	if ntRVA < uintptr(len(dos)) || base > ^uintptr(0)-ntRVA || base+ntRVA > ^uintptr(0)-peOptionalHeaderOffset-requiredOptional {
+		return image, errors.New("invalid PE header offset")
 	}
-	imageSize := uintptr(readUint32(optional + peSizeOfImageOffset))
-	importRVA := uintptr(readUint32(optional + peDataDirectoryOffset + peImportDirectory*8))
-	if imageSize == 0 || importRVA == 0 {
-		return 0, 0, errors.New("PE import directory is missing")
+	var nt [peOptionalHeaderOffset]byte
+	if err := readNativeMemory(base+ntRVA, nt[:]); err != nil {
+		return image, err
 	}
-	imports := base + importRVA
-	if err := requireImageRange(base, imageSize, imports, peImportDescriptorSize); err != nil {
-		return 0, 0, err
+	optionalSize := uintptr(binary.LittleEndian.Uint16(nt[20:]))
+	if binary.LittleEndian.Uint32(nt[:]) != peSignature || optionalSize < requiredOptional {
+		return image, errors.New("invalid PE header")
 	}
-	return imageSize, imports, nil
+	var optional [requiredOptional]byte
+	if err := readNativeMemory(base+ntRVA+peOptionalHeaderOffset, optional[:]); err != nil {
+		return image, err
+	}
+	if binary.LittleEndian.Uint16(optional[:]) != pe32PlusMagic {
+		return image, errors.New("Unicorn is not a 64-bit PE image")
+	}
+	image = peImage{
+		base:        base,
+		size:        uintptr(binary.LittleEndian.Uint32(optional[peSizeOfImageOffset:])),
+		imports:     uintptr(binary.LittleEndian.Uint32(optional[peDataDirectoryOffset+peImportDirectory*8:])),
+		importsSize: uintptr(binary.LittleEndian.Uint32(optional[peDataDirectoryOffset+peImportDirectory*8+4:])),
+	}
+	if image.size == 0 || image.size > ^uintptr(0)-base || ntRVA > image.size || peOptionalHeaderOffset+optionalSize > image.size-ntRVA {
+		return peImage{}, errors.New("PE headers extend beyond the image")
+	}
+	if binary.LittleEndian.Uint32(optional[108:]) <= peImportDirectory || image.imports == 0 || image.importsSize < peImportDescriptorSize {
+		return peImage{}, errors.New("PE import directory is missing")
+	}
+	if err := image.checkRange(image.imports, image.importsSize); err != nil {
+		return peImage{}, err
+	}
+	return image, nil
 }
 
-func findImport(base, imageSize, imports uintptr, dll, function string) (uintptr, error) {
-	for descriptor := imports; ; descriptor += peImportDescriptorSize {
-		if err := requireImageRange(base, imageSize, descriptor, peImportDescriptorSize); err != nil {
+func (image peImage) checkRange(rva, size uintptr) error {
+	if image.base == 0 || image.size > ^uintptr(0)-image.base || rva > image.size || size > image.size-rva {
+		return errors.New("PE data extends beyond the image")
+	}
+	return nil
+}
+
+func (image peImage) read(rva uintptr, buffer []byte) error {
+	if err := image.checkRange(rva, uintptr(len(buffer))); err != nil {
+		return err
+	}
+	return readNativeMemory(image.base+rva, buffer)
+}
+
+func (image peImage) findImport(dll, function string) (uintptr, error) {
+	if err := image.checkRange(image.imports, image.importsSize); err != nil {
+		return 0, err
+	}
+	for offset := uintptr(0); offset <= image.importsSize && peImportDescriptorSize <= image.importsSize-offset; offset += peImportDescriptorSize {
+		var descriptor [peImportDescriptorSize]byte
+		if err := image.read(image.imports+offset, descriptor[:]); err != nil {
 			return 0, err
 		}
-		nameRVA := readUint32(descriptor + 12)
+		nameRVA := uintptr(binary.LittleEndian.Uint32(descriptor[12:]))
 		if nameRVA == 0 {
 			break
 		}
-		name, err := readImageString(base, imageSize, uintptr(nameRVA))
+		name, err := image.readString(nameRVA)
 		if err != nil {
 			return 0, err
 		}
 		if !strings.EqualFold(name, dll) {
 			continue
 		}
-
-		namesRVA := uintptr(readUint32(descriptor))
-		addressesRVA := uintptr(readUint32(descriptor + 16))
+		namesRVA := uintptr(binary.LittleEndian.Uint32(descriptor[:]))
+		addressesRVA := uintptr(binary.LittleEndian.Uint32(descriptor[16:]))
 		if namesRVA == 0 || addressesRVA == 0 {
-			break
+			return 0, errors.New("PE import thunk table is missing")
 		}
-		for index := uintptr(0); ; index++ {
-			nameSlot := base + namesRVA + index*8
-			addressSlot := base + addressesRVA + index*8
-			if err := requireImageRange(base, imageSize, nameSlot, 8); err != nil {
+		for index := uintptr(0); ; index += 8 {
+			// Subtraction before addition also keeps slot arithmetic bounded.
+			if err := image.checkRange(namesRVA, index); err != nil {
 				return 0, err
 			}
-			if err := requireImageRange(base, imageSize, addressSlot, 8); err != nil {
+			if err := image.checkRange(addressesRVA, index); err != nil {
 				return 0, err
 			}
-			nameEntry := readUint64(nameSlot)
+			var thunk, address [8]byte
+			if err := image.read(namesRVA+index, thunk[:]); err != nil {
+				return 0, err
+			}
+			if err := image.read(addressesRVA+index, address[:]); err != nil {
+				return 0, err
+			}
+			nameEntry := binary.LittleEndian.Uint64(thunk[:])
 			if nameEntry == 0 {
 				break
 			}
 			if nameEntry&peOrdinalFlag64 != 0 {
 				continue
 			}
-			name, err := readImageString(base, imageSize, uintptr(nameEntry)+2)
+			if nameEntry > uint64(^uint32(0))-2 {
+				return 0, errors.New("invalid PE import name RVA")
+			}
+			name, err := image.readString(uintptr(nameEntry) + 2)
 			if err != nil {
 				return 0, err
 			}
 			if name == function {
-				return addressSlot, nil
+				return image.base + addressesRVA + index, nil
 			}
 		}
 	}
 	return 0, fmt.Errorf("%s!%s import was not found", dll, function)
 }
 
-func findImagePattern(base, imageSize uintptr, pattern []byte) (uintptr, error) {
-	image := unsafe.Slice((*byte)(unsafe.Pointer(base)), imageSize)
-	first := bytes.Index(image, pattern)
-	if first < 0 {
+func (image peImage) findPattern(pattern []byte) (uintptr, error) {
+	if len(pattern) == 0 || len(pattern) > 4096 {
+		return 0, errors.New("invalid instruction pattern size")
+	}
+	var match uintptr
+	found := false
+	var tail []byte
+	for rva := uintptr(0); rva < image.size; {
+		size := min(uintptr(64<<10), image.size-rva)
+		block := make([]byte, int(size))
+		if err := image.read(rva, block); err != nil {
+			return 0, err
+		}
+		data := append(tail, block...)
+		for start := 0; start <= len(data)-len(pattern); {
+			index := bytes.Index(data[start:], pattern)
+			if index < 0 {
+				break
+			}
+			if found {
+				return 0, errors.New("instruction pattern is not unique")
+			}
+			match, found = image.base+rva-uintptr(len(tail))+uintptr(start+index), true
+			start += index + 1
+		}
+		tail = append([]byte(nil), data[max(0, len(data)-len(pattern)+1):]...)
+		rva += size
+	}
+	if !found {
 		return 0, errors.New("instruction pattern was not found")
 	}
-	if bytes.Index(image[first+len(pattern):], pattern) >= 0 {
-		return 0, errors.New("instruction pattern is not unique")
+	return match, nil
+}
+
+func (image peImage) readString(rva uintptr) (string, error) {
+	var value []byte
+	// PE names are short. Bound malformed strings and never read across a page
+	// after a terminator that happens to sit at its last readable byte.
+	for len(value) < 64<<10 {
+		if err := image.checkRange(rva, 1); err != nil {
+			return "", err
+		}
+		address := image.base + rva
+		size := min(uintptr(256), image.size-rva, uintptr(os.Getpagesize())-address%uintptr(os.Getpagesize()))
+		var block [256]byte
+		if err := image.read(rva, block[:size]); err != nil {
+			return "", err
+		}
+		if end := bytes.IndexByte(block[:size], 0); end >= 0 {
+			return string(append(value, block[:end]...)), nil
+		}
+		value = append(value, block[:size]...)
+		rva += size
 	}
-	return base + uintptr(first), nil
+	return "", errors.New("PE string is not terminated")
+}
+
+func readNativePointer(address uintptr) (uintptr, error) {
+	var data [unsafe.Sizeof(uintptr(0))]byte
+	if err := readNativeMemory(address, data[:]); err != nil {
+		return 0, err
+	}
+	if len(data) == 8 {
+		return uintptr(binary.LittleEndian.Uint64(data[:])), nil
+	}
+	return uintptr(binary.LittleEndian.Uint32(data[:])), nil
 }
 
 func replaceImport(address, replacement uintptr) error {
-	if *(*uintptr)(unsafe.Pointer(address)) == replacement {
-		return nil
+	current, err := readNativePointer(address)
+	if err != nil || current == replacement {
+		return err
+	}
+	var data [unsafe.Sizeof(uintptr(0))]byte
+	if len(data) == 8 {
+		binary.LittleEndian.PutUint64(data[:], uint64(replacement))
+	} else {
+		binary.LittleEndian.PutUint32(data[:], uint32(replacement))
 	}
 	var oldProtection uint32
-	result, _, callErr := virtualProtect.Call(address, unsafe.Sizeof(replacement), pageReadWrite, uintptr(unsafe.Pointer(&oldProtection)))
+	result, _, callErr := virtualProtect.Call(address, uintptr(len(data)), pageReadWrite, uintptr(unsafe.Pointer(&oldProtection)))
 	if result == 0 {
 		return fmt.Errorf("make import table writable: %w", callErr)
 	}
-	*(*uintptr)(unsafe.Pointer(address)) = replacement
+	writeErr := writeNativeMemory(address, data[:])
 	var ignored uint32
-	result, _, restoreErr := virtualProtect.Call(address, unsafe.Sizeof(replacement), uintptr(oldProtection), uintptr(unsafe.Pointer(&ignored)))
+	result, _, restoreErr := virtualProtect.Call(address, uintptr(len(data)), uintptr(oldProtection), uintptr(unsafe.Pointer(&ignored)))
 	if result == 0 {
-		return fmt.Errorf("restore import table protection: %w", restoreErr)
+		return errors.Join(writeErr, fmt.Errorf("restore import table protection: %w", restoreErr))
 	}
-	return nil
+	return writeErr
 }
 
 func commitVirtualAlloc(address, size, allocationType, protection uintptr) uintptr {
@@ -173,36 +294,4 @@ func commitVirtualAlloc(address, size, allocationType, protection uintptr) uintp
 	}
 	result, _, _ := syscall.SyscallN(originalVirtualAlloc.Load(), address, size, allocationType, protection)
 	return result
-}
-
-func requireImageRange(base, imageSize, address, size uintptr) error {
-	if address < base || address-base > imageSize || size > imageSize-(address-base) {
-		return errors.New("PE import table extends beyond the image")
-	}
-	return nil
-}
-
-func readImageString(base, imageSize, rva uintptr) (string, error) {
-	if rva >= imageSize {
-		return "", errors.New("PE string extends beyond the image")
-	}
-	data := unsafe.Slice((*byte)(unsafe.Pointer(base+rva)), imageSize-rva)
-	for index, value := range data {
-		if value == 0 {
-			return string(data[:index]), nil
-		}
-	}
-	return "", errors.New("PE string is not terminated")
-}
-
-func readUint16(address uintptr) uint16 {
-	return binary.LittleEndian.Uint16(unsafe.Slice((*byte)(unsafe.Pointer(address)), 2))
-}
-
-func readUint32(address uintptr) uint32 {
-	return binary.LittleEndian.Uint32(unsafe.Slice((*byte)(unsafe.Pointer(address)), 4))
-}
-
-func readUint64(address uintptr) uint64 {
-	return binary.LittleEndian.Uint64(unsafe.Slice((*byte)(unsafe.Pointer(address)), 8))
 }

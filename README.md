@@ -174,6 +174,20 @@ go test ./...
 go vet ./...
 ```
 
+Windows 竞态检测使用 `tools/test-race.ps1`，需要带 MinGW-w64 8+ 运行库的
+64 位 GCC（旧 Dev-C++ GCC 4.9.2 不满足要求）。脚本检查 `libsynchronization.a`，
+启用 cgo，并限制构建并发；退出后恢复环境变量和工作目录。
+
+```powershell
+.\tools\test-race.ps1 -Compiler 'D:\appleservices-deps\race-toolchain\gcc-16.2.0-mingw14\mingw64\bin\gcc.exe'
+# 可选：用已缓存的官方 DLL 验证原生补丁与实际模拟执行，不下载资源或登录账号
+.\tools\test-race.ps1 -Compiler 'D:\path\to\gcc.exe' -Packages './internal/sap/unicorn' -UnicornLibrary 'D:\path\to\libunicorn.dll'
+```
+
+也可通过 `APPLESERVICES_RACE_CC` 指定编译器。兼容运行库要求见
+[Go 官方文档](https://go.dev/doc/articles/race_detector#Requirements)，便携 GCC 可从
+[WinLibs](https://winlibs.com/) 获取；工具链应放在仓库外。
+
 测试使用本地模拟认证和本地 HTTP 服务，不访问真实 Apple 账号。
 本次已使用用户授权账号完成真实短信验证和 iCloud 登录，并使用保存的会话再次通过密码认证及 iCloud 令牌交换，未再次要求验证码。
 未验证其他账号。随后已通过本机 Apple 推送服务取得真实令牌，设备登记请求被接受，
