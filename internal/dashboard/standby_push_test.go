@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +26,82 @@ type fakeStandbyPush struct {
 	events  chan aps.Event
 	closed  chan struct{}
 	closeMu sync.Once
+}
+
+func TestStandbyPushResponseIsSubmittedOnceWhileInFlight(t *testing.T) {
+	for _, failure := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failure-%v", failure), func(t *testing.T) {
+			account, _ := standbyFixture(t, 11)
+			entry := &standbyAccountPush{pendingTx: "fixture-request", pendingCmd: aps.SignInRequestCommand}
+			server := &Server{standbyPush: map[string]*standbyAccountPush{account.ID: entry}}
+			entered, release := make(chan struct{}), make(chan struct{})
+			var releaseOnce sync.Once
+			defer releaseOnce.Do(func() { close(release) })
+			var calls atomic.Int32
+			server.respondStandbyPush = func(ctx context.Context, _ nativeadi.Config, _, _ string, _ int, _ string, _ bool) (string, error) {
+				if calls.Add(1) == 1 {
+					close(entered)
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return "", ctx.Err()
+					}
+					if failure {
+						return "", errors.New("fixture failure")
+					}
+				}
+				return "123456", nil
+			}
+			action := control.Action{Action: "allow", RequestID: standbyRequestID(entry.pendingTx)}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			finished := make(chan control.Result, 1)
+			go func() { finished <- server.standbyPushAction(ctx, account, action) }()
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatal("first response did not start")
+			}
+			conflict := action
+			conflict.Action = "deny"
+			if result := server.standbyPushAction(ctx, account, conflict); result.OK {
+				t.Error("a conflicting response was submitted while approval was in flight")
+			}
+			if calls.Load() != 1 || server.standbyPending(account) == nil {
+				t.Error("concurrent response changed or resubmitted the pending request")
+			}
+			expectedCalls := int32(1)
+			if !failure {
+				// A newer push must remain actionable while an older response is
+				// finishing; deduplication belongs to a transaction, not the account.
+				entry.mu.Lock()
+				entry.pendingTx = "fixture-new-request"
+				entry.mu.Unlock()
+				newAction := control.Action{Action: "allow", RequestID: standbyRequestID("fixture-new-request")}
+				if next := server.standbyPushAction(ctx, account, newAction); !next.OK {
+					t.Error("an older in-flight response blocked a newer request")
+				}
+				expectedCalls++
+			}
+			releaseOnce.Do(func() { close(release) })
+			select {
+			case result := <-finished:
+				if result.OK == failure {
+					t.Error("first response returned the wrong result")
+				}
+			case <-ctx.Done():
+				t.Fatal("first response did not finish")
+			}
+			retry := server.standbyPushAction(ctx, account, action)
+			if failure {
+				if !retry.OK || calls.Load() != 2 {
+					t.Error("failed response did not release the request for an explicit retry")
+				}
+			} else if retry.OK || calls.Load() != expectedCalls {
+				t.Error("a completed request was submitted again")
+			}
+		})
+	}
 }
 
 func newFakeStandbyPush(token []byte) *fakeStandbyPush {
@@ -161,14 +240,16 @@ func TestStandbyPushReceivesAndApprovesMacUnlockWhileAccountStopped(t *testing.T
 
 	// Cancellation (cmd=400) clears pending request.
 	fake.events <- aps.Event{Command: aps.UnlockAccountCommand, AccountID: "adsid-fixture", TransactionID: "unlock-txn-888"}
-	for time.Now().Before(time.Now().Add(time.Second)) {
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
 		if server.standbyPending(account) != nil {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	fake.events <- aps.Event{Command: aps.CancelRequestCommand, PreviousTransactionID: "unlock-txn-888"}
-	for time.Now().Before(time.Now().Add(time.Second)) {
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
 		if server.standbyPending(account) == nil {
 			break
 		}
@@ -247,7 +328,8 @@ func TestStandbyPushAutoApprovesSignInAndUnlockRequests(t *testing.T) {
 	}
 
 	// Pending state must clear automatically without manual action.
-	for time.Now().Before(time.Now().Add(time.Second)) {
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
 		if server.standbyPending(account) == nil {
 			break
 		}

@@ -234,6 +234,9 @@ func (s *Server) addAccount(ctx context.Context, creds credentials) (control.Res
 	if strings.TrimSpace(creds.AppleID) == "" || creds.Password == "" {
 		return control.Result{Message: "请输入 Apple 账户和密码"}, ""
 	}
+	if ctx.Err() != nil {
+		return control.Result{Message: "连接请求已取消或超时，请重新连接"}, ""
+	}
 	if s.registryNote != "" {
 		return control.Result{Message: s.registryNote + "；修复后请重启面板"}, ""
 	}
@@ -1229,6 +1232,9 @@ func (s *Server) workerRefreshEvery() time.Duration {
 
 func (s *Server) startInModeInternal(ctx context.Context, dir string, creds credentials, account *Account, resume bool, allowAutoActivate bool) control.Result {
 	defer func() { creds.Password = "" }()
+	if ctx.Err() != nil {
+		return control.Result{Message: "连接请求已取消或超时，请重新连接"}
+	}
 	if !s.launchMu.TryLock() {
 		return control.Result{Message: "正在启动，请稍等"}
 	}
@@ -1278,7 +1284,13 @@ func (s *Server) startInModeInternal(ctx context.Context, dir string, creds cred
 	// The worker must not start until that account-private identity exists;
 	// otherwise it exits before Apple credential authentication begins.
 	if err := s.ensureMacPushState(ctx, dir); err != nil {
+		if ctx.Err() != nil {
+			return control.Result{Message: "连接请求已取消或超时，请重新连接"}
+		}
 		return control.Result{Message: "无法初始化该账号的独立 Mac 推送身份，请检查本机依赖后重试"}
+	}
+	if ctx.Err() != nil {
+		return control.Result{Message: "连接请求已取消或超时，请重新连接"}
 	}
 	output, err := os.OpenFile(filepath.Join(dir, "daemon.out.log"), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 	if err != nil {
@@ -1320,6 +1332,9 @@ func (s *Server) startInModeInternal(ctx context.Context, dir string, creds cred
 		command.Env = append(command.Env, "APPLESERVICES_SOCKS_PROXY="+proxyURL)
 	}
 	command.Stdout, command.Stderr = output, diagnostic
+	if ctx.Err() != nil {
+		return control.Result{Message: "连接请求已取消或超时，请重新连接"}
+	}
 	if command.Start() != nil {
 		return control.Result{Message: "后台启动失败，请检查本机依赖"}
 	}

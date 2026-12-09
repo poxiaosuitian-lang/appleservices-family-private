@@ -228,7 +228,7 @@ func TestRecoveryStatusDoesNotLeakAcrossDisabledAccounts(t *testing.T) {
 		if json.Unmarshal(w.Body.Bytes(), &out) != nil || len(out.Profiles) != 1 {
 			t.Fatal("invalid profile response")
 		}
-	if (out.Profiles[0].RecoveryStatus != nil) != (id == "enabled") {
+		if (out.Profiles[0].RecoveryStatus != nil) != (id == "enabled") {
 			t.Fatal("another account's listener was shown for disabled account")
 		}
 		if id == "enabled" && (out.Profiles[0].RecoveryEnabled == nil || !*out.Profiles[0].RecoveryEnabled) {
@@ -320,6 +320,108 @@ type fakeRecoveryClient struct {
 	badSource string
 	job       *hmesync.RecoveryJob
 	completed chan string
+}
+
+type availabilityRecoveryClient struct {
+	calls   chan []string
+	replies chan error
+	closed  chan struct{}
+}
+
+func (f *availabilityRecoveryClient) Wait(ctx context.Context, _, _, _ string, sources []string) (*hmesync.RecoveryJob, error) {
+	select {
+	case f.calls <- append([]string(nil), sources...):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	select {
+	case err := <-f.replies:
+		return nil, err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+func (*availabilityRecoveryClient) Complete(context.Context, string, string, string, hmesync.RecoveryJob, string) error {
+	return nil
+}
+func (f *availabilityRecoveryClient) Close() { close(f.closed) }
+
+func TestRecoveryListenerTracksAccountAvailability(t *testing.T) {
+	dir := t.TempDir()
+	account := &Account{ID: "availability", AppleID: "owner@example.test", Dir: dir}
+	source := hmesync.SourceID(account.AppleID)
+	profile := syncProfile{ID: "fixture", RecoverySources: map[string]string{account.ID: source}}
+	fake := &availabilityRecoveryClient{calls: make(chan []string, 1), replies: make(chan error, 1), closed: make(chan struct{})}
+	server := &Server{accounts: []*Account{account}, newRecoveryClient: func() recoveryClient { return fake }}
+	writeState := func(state string) {
+		t.Helper()
+		data, _ := json.Marshal(Status{State: state})
+		if err := os.WriteFile(filepath.Join(dir, "runtime.json"), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeState("account_locked")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); server.listenRecovery(ctx, profile) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("listener did not stop")
+		}
+	})
+	waitPaused := func() {
+		t.Helper()
+		deadline := time.NewTimer(4 * time.Second)
+		defer deadline.Stop()
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if status, ok := server.recoveryStatus.Load(profile.ID); ok && status.(recoveryStatus).State == "disconnected" {
+				return
+			}
+			select {
+			case <-fake.closed:
+				t.Fatal("listener exited while a registered account was temporarily locked")
+			case <-fake.calls:
+				t.Fatal("listener sent a wait request for a locked account")
+			case <-ticker.C:
+			case <-deadline.C:
+				t.Fatal("listener did not pause for the locked account")
+			}
+		}
+	}
+	waitCall := func() {
+		t.Helper()
+		select {
+		case sources := <-fake.calls:
+			if len(sources) != 1 || sources[0] != source {
+				t.Fatal("listener resumed with the wrong account")
+			}
+		case <-done:
+			t.Fatal("listener exited instead of resuming")
+		case <-time.After(4 * time.Second):
+			t.Fatal("listener did not resume after account recovery")
+		}
+	}
+	waitPaused()
+	writeState("stopped")
+	waitCall()
+	// A terminal state after a successful long poll must be checked again.
+	writeState("account_disabled")
+	fake.replies <- nil
+	waitPaused()
+	writeState("stopped")
+	waitCall()
+	// An invalid server key remains a terminal listener error until config changes.
+	fake.replies <- hmesync.ErrSyncUnauthorized
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("unauthorized listener did not stop")
+	}
 }
 
 func (f *fakeRecoveryClient) Wait(ctx context.Context, _, _, _ string, sources []string) (*hmesync.RecoveryJob, error) {

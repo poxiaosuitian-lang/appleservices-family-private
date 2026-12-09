@@ -2,6 +2,7 @@ package dashboard
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -27,6 +28,38 @@ func TestMacPushStateRequiresCompleteAccountPrivateFiles(t *testing.T) {
 	}
 	if !macPushStateReady(dir) {
 		t.Fatal("complete Mac APS state was rejected")
+	}
+}
+
+func TestEnsureMacPushStateHonorsCancellationWithCompleteState(t *testing.T) {
+	for _, cancelDuringProvision := range []bool{false, true} {
+		dir := t.TempDir()
+		ctx, cancel := context.WithCancel(context.Background())
+		writeState := func() {
+			t.Helper()
+			for _, name := range []string{"device.json", "native-adi/hw_info.plist", "push.json"} {
+				path := filepath.Join(dir, name)
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		server := &Server{provisionMacPush: func(context.Context, string) error {
+			writeState()
+			cancel()
+			return nil
+		}}
+		if !cancelDuringProvision {
+			writeState()
+			cancel()
+		}
+		if err := server.ensureMacPushState(ctx, dir); !errors.Is(err, context.Canceled) {
+			t.Errorf("canceled bootstrap returned %v (during provision=%v)", err, cancelDuringProvision)
+		}
+		cancel()
 	}
 }
 

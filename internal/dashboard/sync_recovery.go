@@ -292,13 +292,19 @@ func (s *Server) listenRecovery(ctx context.Context, p syncProfile) {
 		client = hmesync.NewRecoveryClient()
 	}
 	defer client.Close()
-	allSources := s.recoverySourcesForProfile(p)
-	if len(allSources) == 0 {
-		return
-	}
 	skippedUntil := map[string]time.Time{}
 	failures := 0
 	for ctx.Err() == nil {
+		// Availability can change without a profile edit. Keep an idle listener
+		// alive for temporarily restricted accounts and refresh before each wait.
+		allSources := s.recoverySourcesForProfile(p)
+		if len(allSources) == 0 {
+			s.setRecoveryStatus(p.ID, "disconnected", "账号暂不可用，恢复后继续监听")
+			if !waitRecovery(ctx, 2*time.Second) {
+				return
+			}
+			continue
+		}
 		now := time.Now()
 		activeSources := make([]string, 0, len(allSources))
 		for _, source := range allSources {

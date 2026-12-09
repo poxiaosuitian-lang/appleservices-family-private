@@ -16,6 +16,9 @@ import (
 // key and token before the trusted-device worker starts. It never receives
 // Apple account credentials and refuses to accept a partial result.
 func (s *Server) ensureMacPushState(ctx context.Context, dir string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if macPushStateReady(dir) {
 		return nil
 	}
@@ -28,6 +31,9 @@ func (s *Server) ensureMacPushState(ctx context.Context, dir string) error {
 			return err
 		}
 		lastErr = s.provisionMacPush(ctx, dir)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if macPushStateReady(dir) {
 			return nil
 		}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Laky-64/appleservices"
@@ -87,5 +88,73 @@ func TestEmptyFirstLoginDoesNotCreateAccount(t *testing.T) {
 	files, err := os.ReadDir(root)
 	if err != nil || len(files) != 0 || len(s.accounts) != 0 {
 		t.Fatal("empty login created account state")
+	}
+}
+
+func TestCanceledStartDoesNotPrepareWorkerLogs(t *testing.T) {
+	for _, stage := range []string{"before-start", "during-provision"} {
+		t.Run(stage, func(t *testing.T) {
+			root := t.TempDir()
+			worker := filepath.Join(root, "worker.exe")
+			if err := os.WriteFile(worker, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			s, err := New(Config{Dir: root, Worker: worker, Port: 0})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.listener.Close()
+			_, id := s.addAccount(context.Background(), credentials{AppleID: "cancel@example.test", Password: "fixture"})
+			account := s.lookup(id)
+			if account == nil {
+				t.Fatal("fixture account was not registered")
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			s.provisionMacPush = func(context.Context, string) error {
+				for _, name := range []string{"native-adi/hw_info.plist", "push.json"} {
+					path := filepath.Join(account.Dir, name)
+					if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+						return err
+					}
+					if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
+						return err
+					}
+				}
+				cancel()
+				return nil
+			}
+			if stage == "before-start" {
+				cancel()
+			}
+			result := s.startAccount(ctx, account, credentials{Password: "fixture"})
+			if result.OK || !strings.Contains(result.Message, "取消") {
+				t.Errorf("canceled start was not reported: %+v", result)
+			}
+			for _, name := range []string{"daemon.out.log", "daemon.err.log"} {
+				if _, err := os.Stat(filepath.Join(account.Dir, name)); !os.IsNotExist(err) {
+					t.Errorf("canceled start prepared %s", name)
+				}
+			}
+		})
+	}
+}
+
+func TestCanceledFirstLoginDoesNotRegisterAccount(t *testing.T) {
+	root := t.TempDir()
+	server, err := New(Config{Dir: root, Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.listener.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	result := server.Start(ctx, credentials{AppleID: "canceled@example.test", Password: "fixture"})
+	if result.OK || !strings.Contains(result.Message, "取消") {
+		t.Fatalf("canceled first login was not rejected: %+v", result)
+	}
+	files, err := os.ReadDir(root)
+	if err != nil || len(files) != 0 || len(server.accounts) != 0 {
+		t.Fatal("canceled first login created account state")
 	}
 }

@@ -35,6 +35,7 @@ type standbyAccountPush struct {
 
 	mu          sync.Mutex
 	connected   bool
+	responding  map[string]bool
 	pendingTx   string
 	pendingCmd  int
 	pendingKind string
@@ -424,6 +425,9 @@ func (s *Server) standbyPushAction(parent context.Context, account *Account, act
 	if action.RequestID == "" {
 		return control.Result{Message: "请重新查看当前登录请求"}
 	}
+	if parent.Err() != nil {
+		return control.Result{Message: "操作已取消或超时"}
+	}
 	s.standbyPushMu.Lock()
 	entry := s.standbyPush[account.ID]
 	s.standbyPushMu.Unlock()
@@ -434,10 +438,24 @@ func (s *Server) standbyPushAction(parent context.Context, account *Account, act
 	tx := entry.pendingTx
 	cmd := entry.pendingCmd
 	kind := entry.pendingKind
-	entry.mu.Unlock()
 	if tx == "" || standbyRequestID(tx) != action.RequestID {
+		entry.mu.Unlock()
 		return control.Result{Message: "请求已取消或发生变化"}
 	}
+	if entry.responding[tx] {
+		entry.mu.Unlock()
+		return control.Result{Message: "正在处理该请求，请稍等"}
+	}
+	if entry.responding == nil {
+		entry.responding = make(map[string]bool)
+	}
+	entry.responding[tx] = true
+	entry.mu.Unlock()
+	defer func() {
+		entry.mu.Lock()
+		delete(entry.responding, tx)
+		entry.mu.Unlock()
+	}()
 
 	id, err := loadStandbyIdentity(account)
 	if err != nil {
