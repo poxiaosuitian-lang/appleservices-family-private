@@ -49,15 +49,19 @@ func TestFilteredActivationEnvSetsRunAsInvokerAndStripsSecrets(t *testing.T) {
 	t.Setenv("APPLESERVICES_PASSWORD", "secret")
 	t.Setenv("HTTP_PROXY", "http://proxy.invalid")
 	t.Setenv("__COMPAT_LAYER", "RequireAdministrator")
+	t.Setenv("PYTHONUTF8", "0")
 	env := filteredActivationEnv("owner@example.test")
 	if !slices.Contains(env, "__COMPAT_LAYER=RunAsInvoker") {
 		t.Fatal("activation env did not set __COMPAT_LAYER=RunAsInvoker")
+	}
+	if !slices.Contains(env, "PYTHONUTF8=1") {
+		t.Fatal("activation env did not set PYTHONUTF8=1")
 	}
 	if !slices.Contains(env, "APPLESERVICES_APPLEID=owner@example.test") || !slices.Contains(env, "APPLESERVICES_DELEGATE_PATH=v2") || !slices.Contains(env, "NO_PROXY=*") {
 		t.Fatal("activation env missing required settings")
 	}
 	for _, entry := range env {
-		if entry == "APPLESERVICES_PASSWORD=secret" || entry == "HTTP_PROXY=http://proxy.invalid" || entry == "__COMPAT_LAYER=RequireAdministrator" {
+		if entry == "APPLESERVICES_PASSWORD=secret" || entry == "HTTP_PROXY=http://proxy.invalid" || entry == "__COMPAT_LAYER=RequireAdministrator" || entry == "PYTHONUTF8=0" {
 			t.Fatalf("unexpected inherited env entry: %s", entry)
 		}
 	}
@@ -164,6 +168,28 @@ Account limit reached. status=1
 	for _, secret := range []string{"owner@example.test", "super-secret-pet", "secret"} {
 		if strings.Contains(got, secret) {
 			t.Fatalf("safeActivationDetail leaked sensitive value %q: %q", secret, got)
+		}
+	}
+}
+
+func TestSafeNACDetailPreservesSafeFailuresAndStripsSecrets(t *testing.T) {
+	output := []byte(`
+APPLESERVICES_APPLEID=owner@example.test
+secret token=super-secret-token
+NAC verified TLS request failed
+NAC HTTP 503
+Mac NAC diagnostic failed: UnicodeDecodeError
+{"stage": "emulation-budget", "instruction": "0x1234"}
+`)
+	got := safeNACDetail(output)
+	for _, want := range []string{"NAC verified TLS request failed", "NAC HTTP 503", "Mac NAC diagnostic failed: UnicodeDecodeError", "emulation-budget"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("safeNACDetail(%q) missing %q", got, want)
+		}
+	}
+	for _, secret := range []string{"owner@example.test", "super-secret-token", "0x1234"} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("safeNACDetail leaked value %q: %q", secret, got)
 		}
 	}
 }

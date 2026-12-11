@@ -66,22 +66,24 @@ func activationTuple(info *control.ActivationInfo) string {
 }
 
 func filteredActivationEnv(appleID string) []string {
-	result := make([]string, 0, len(os.Environ())+4)
+	result := make([]string, 0, len(os.Environ())+5)
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
 		switch {
 		case strings.EqualFold(key, "APPLESERVICES_APPLEID"), strings.EqualFold(key, "APPLESERVICES_PASSWORD"),
 			strings.EqualFold(key, "HTTP_PROXY"), strings.EqualFold(key, "HTTPS_PROXY"), strings.EqualFold(key, "ALL_PROXY"),
 			strings.EqualFold(key, "APPLESERVICES_SOCKS_PROXY"), strings.EqualFold(key, "APPLESERVICES_DELEGATE_DUMP"),
-			strings.EqualFold(key, "APPLESERVICES_DELEGATE_PATH"), strings.EqualFold(key, "__COMPAT_LAYER"):
+			strings.EqualFold(key, "APPLESERVICES_DELEGATE_PATH"), strings.EqualFold(key, "__COMPAT_LAYER"),
+			strings.EqualFold(key, "PYTHONUTF8"):
 			continue
 		}
 		result = append(result, entry)
 	}
 	// accountsetupcheck.exe contains "setup" in its filename, which triggers
 	// Windows UAC Installer Detection (ERROR_ELEVATION_REQUIRED) without an
-	// embedded manifest unless RunAsInvoker is requested.
-	return append(result, "APPLESERVICES_APPLEID="+appleID, "APPLESERVICES_DELEGATE_PATH=v2", "NO_PROXY=*", "__COMPAT_LAYER=RunAsInvoker")
+	// embedded manifest unless RunAsInvoker is requested. PYTHONUTF8=1 keeps
+	// Python helpers independent of the Windows ANSI code page (e.g. cp936).
+	return append(result, "APPLESERVICES_APPLEID="+appleID, "APPLESERVICES_DELEGATE_PATH=v2", "NO_PROXY=*", "__COMPAT_LAYER=RunAsInvoker", "PYTHONUTF8=1")
 }
 
 func runActivationCommand(ctx context.Context, root, appleID, executable string, args ...string) ([]byte, error) {
@@ -351,6 +353,43 @@ func (s *Server) acceptActivationTerms(ctx context.Context, root string, account
 	return readTermsReceipt(termsDump + ".update.json")
 }
 
+var nacDetailPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`Mac NAC diagnostic failed:\s*[A-Za-z0-9_]+`),
+	regexp.MustCompile(`NAC HTTP\s+\d{3}`),
+	regexp.MustCompile(`NAC verified TLS request failed`),
+	regexp.MustCompile(`Apple NAC session response refused`),
+	regexp.MustCompile(`NAC binary hash mismatch`),
+	regexp.MustCompile(`NACSign returned empty validation`),
+	regexp.MustCompile(`emulation-budget`),
+}
+
+func safeNACDetail(output []byte) string {
+	var parts []string
+	seen := map[string]bool{}
+	for _, line := range strings.Split(string(output), "\n") {
+		trimmed := strings.TrimSpace(line)
+		lower := strings.ToLower(trimmed)
+		if trimmed == "" || strings.Contains(trimmed, "@") || strings.Contains(lower, "password") ||
+			strings.Contains(lower, "secret") || strings.Contains(lower, "cookie") || strings.Contains(lower, "dsid") ||
+			strings.Contains(lower, "token") {
+			continue
+		}
+		for _, re := range nacDetailPatterns {
+			for _, match := range re.FindAllString(trimmed, -1) {
+				if !seen[match] {
+					seen[match] = true
+					parts = append(parts, match)
+				}
+			}
+		}
+	}
+	detail := strings.Join(parts, ", ")
+	if len(detail) > 120 {
+		detail = detail[:120]
+	}
+	return detail
+}
+
 func (s *Server) generateActivationNAC(ctx context.Context, root string, account *Account, workDir string) (string, error) {
 	if err := os.MkdirAll(workDir, 0700); err != nil {
 		return "", err
@@ -366,7 +405,11 @@ func (s *Server) generateActivationNAC(ctx context.Context, root string, account
 		"--runtime", runtimeCopy, "--encrypt-dll", filepath.Join(root, ".cache", "activation-source-review", "mac-io-encrypt.dll"),
 		"--validation-out", validation, "--synthetic-missing-board-fields", "--transport", filepath.Join(filepath.Dir(s.config.Worker), "nacexchange.exe"))
 	if nacErr != nil || !strings.Contains(string(nacOutput), `"stage": "NACSign"`) {
-		return "", errors.New("Mac NAC 生成未完成")
+		message := "Mac NAC 生成未完成"
+		if detail := safeNACDetail(nacOutput); detail != "" {
+			message += "（" + detail + "）"
+		}
+		return "", errors.New(message)
 	}
 	return validation, nil
 }

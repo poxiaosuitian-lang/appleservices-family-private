@@ -86,12 +86,13 @@ func (s *Server) runMacPushProvisioner(ctx context.Context, dir string) error {
 			strings.EqualFold(key, "HTTP_PROXY"),
 			strings.EqualFold(key, "HTTPS_PROXY"),
 			strings.EqualFold(key, "ALL_PROXY"),
-			strings.EqualFold(key, "APPLESERVICES_SOCKS_PROXY"):
+			strings.EqualFold(key, "APPLESERVICES_SOCKS_PROXY"),
+			strings.EqualFold(key, "PYTHONUTF8"):
 			continue
 		}
 		command.Env = append(command.Env, entry)
 	}
-	command.Env = append(command.Env, "NO_PROXY=*")
+	command.Env = append(command.Env, "NO_PROXY=*", "PYTHONUTF8=1")
 	var output bytes.Buffer
 	command.Stdout = &output
 	command.Stderr = &output

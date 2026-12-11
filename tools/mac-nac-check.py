@@ -20,6 +20,22 @@ import uuid
 import requests
 
 
+def build_apple_ca_bundle(repo_root: Path, runtime: Path) -> Path:
+    roots_source = (repo_root / "gsa" / "apple_root_ca.go").read_text(encoding="utf-8")
+    match = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", roots_source, re.S)
+    if not match:
+        raise RuntimeError("Apple Root CA missing from gsa/apple_root_ca.go")
+    apple_root = match.group()
+    ca_path = runtime / "apple-ca-bundle.pem"
+    ca_path.write_text(
+        Path(requests.certs.where()).read_text(encoding="utf-8") + "\n" + apple_root + "\n",
+        encoding="utf-8",
+    )
+    with ca_path.open("a", encoding="utf-8") as bundle:
+        bundle.write((repo_root / "gsa" / "apple_root_ca_g3.pem").read_text(encoding="utf-8"))
+    return ca_path
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--profile", type=Path, required=True)
@@ -30,12 +46,7 @@ def main():
     ap.add_argument("--transport", type=Path, help="compiled nacexchange with GSA's verified Apple TLS transport")
     args = ap.parse_args()
     profile, runtime, dll, output = [p.resolve() for p in (args.profile, args.runtime, args.encrypt_dll, args.validation_out)]
-    roots_source = (Path(__file__).resolve().parents[1] / "gsa" / "apple_root_ca.go").read_text()
-    apple_root = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", roots_source, re.S).group()
-    ca_path = runtime / "apple-ca-bundle.pem"
-    ca_path.write_text(Path(requests.certs.where()).read_text() + "\n" + apple_root + "\n")
-    with ca_path.open("a") as bundle:
-        bundle.write((Path(__file__).resolve().parents[1] / "gsa" / "apple_root_ca_g3.pem").read_text())
+    ca_path = build_apple_ca_bundle(Path(__file__).resolve().parents[1], runtime)
     apple = requests.Session()
     apple.verify = str(ca_path)
     transport = args.transport.resolve() if args.transport else None
