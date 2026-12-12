@@ -25,6 +25,7 @@ import (
 
 	"github.com/Laky-64/appleservices/aps"
 	"github.com/Laky-64/appleservices/icloud"
+	"github.com/Laky-64/appleservices/internal/accountstate"
 	"github.com/Laky-64/appleservices/internal/apppassword"
 	"github.com/Laky-64/appleservices/internal/backgroundexec"
 	"github.com/Laky-64/appleservices/internal/buildinfo"
@@ -220,7 +221,7 @@ func (s *Server) listAccounts(ctx context.Context) []AccountView {
 			item.Message = account.message
 		}
 		account.mu.Unlock()
-		if !status.Running {
+		if !status.Running && !accountstate.Restricted(status.State) {
 			if pending := s.standbyPending(account); pending != nil {
 				item.HasPending = true
 				item.PendingKind = pending.Kind
@@ -402,9 +403,7 @@ func (s *Server) accountStatus(account *Account) Status {
 func (s *Server) readStatus() Status { return s.readStatusFrom(s.config.Dir) }
 
 func (s *Server) readStatusFrom(dir string) Status {
-	var status Status
-	data, _ := os.ReadFile(filepath.Join(dir, "runtime.json"))
-	json.Unmarshal(data, &status)
+	status := readWorkerStatus(dir)
 	if !status.Running || !s.ownsIn(status.PID, dir) {
 		status.Running = false
 		status.Authenticated = false
@@ -590,6 +589,9 @@ func runFamilyStatus(ctx context.Context, helper string, account *Account, joinS
 }
 
 func runFamilyStatusWithProxy(ctx context.Context, helper string, account *Account, joinStorage bool, proxyURL string) (*control.FamilyInfo, error) {
+	if state := readWorkerStatus(account.Dir).State; accountstate.Restricted(state) {
+		return nil, errors.New(accountstate.Message(state))
+	}
 	args := []string{"-dir", account.Dir, "-safe-json"}
 	if joinStorage {
 		args = append(args, "-join-shared-storage")
@@ -863,8 +865,10 @@ func familyRemovalFailureMessage(output string, target *Account) string {
 	case strings.Contains(output, "child-account removal is unsupported"):
 		return "Apple 不允许直接移出儿童账号，需先转移至其他家庭组"
 	case strings.Contains(output, "This action cannot be completed at this time."), strings.Contains(output, "You do not have the proper privileges to perform this action."):
-		if target != nil && strings.Contains(lastProcessError(filepath.Join(target.Dir, "daemon.err.log")), "已被 Apple 风控停用") {
-			return "Apple 服务端拒绝移出该成员（This action cannot be completed at this time.）：目标子号已被 Apple 风控停用，Apple 当前冻结了该家庭成员的变更"
+		if target != nil {
+			if state := readWorkerStatus(target.Dir).State; accountstate.Restricted(state) {
+				return "Apple 拒绝移出该成员。目标" + accountstate.Message(state)
+			}
 		}
 		return "Apple 服务端拒绝移出该成员（当前家庭组或成员状态受限，Apple 暂不允许执行此操作）"
 	default:
@@ -1147,7 +1151,7 @@ func (s *Server) snapshotFor(ctx context.Context, id string) view {
 	if session.AppleID != "" {
 		result.Account = maskAccount(session.AppleID)
 	}
-	if result.Status.Running {
+	if result.Status.Running && !accountstate.Restricted(result.Status.State) {
 		var live control.View
 		if s.callFor(ctx, dir, "/view", nil, &live) == nil && json.Unmarshal(live.Status, &result.Status) == nil {
 			result.Devices = live.Devices
@@ -1165,7 +1169,12 @@ func (s *Server) snapshotFor(ctx context.Context, id string) view {
 	if account != nil && !result.Status.PasswordRemembered && hasSavedLoginPassword(account.Dir, account.AppleID) {
 		result.Status.PasswordRemembered = true
 	}
-	if account != nil && !result.Status.Running {
+	if accountstate.Restricted(result.Status.State) {
+		result.AutoApproveRequests, result.ActivationReady = false, false
+		result.CodeReady, result.ControlReady = false, false
+		result.Pending = nil
+		result.Message = accountstate.Message(result.Status.State)
+	} else if account != nil && !result.Status.Running {
 		_, localErr := localDeviceConfig(account)
 		result.LocalCodeAvailable = localErr == nil
 		if s.standbyPushConnected(account) {
@@ -1242,13 +1251,16 @@ func (s *Server) startInModeInternal(ctx context.Context, dir string, creds cred
 		return control.Result{Message: "正在启动，请稍等"}
 	}
 	defer s.launchMu.Unlock()
+	current := s.readStatusFrom(dir)
+	if resume && accountstate.Restricted(current.State) {
+		return control.Result{Message: accountstate.Message(current.State)}
+	}
 	s.setMessage(account, "")
 	if !resume && creds.Password == "" && strings.TrimSpace(creds.AppleID) != "" {
 		if saved, err := loadSavedLoginPassword(dir, creds.AppleID); err == nil && saved != "" {
 			creds.Password = saved
 		}
 	}
-	current := s.readStatusFrom(dir)
 	if current.Running {
 		// A password supplied for an already-running account is an explicit
 		// reconnect request. Do not silently report the old passwordless worker
@@ -1362,7 +1374,7 @@ func (s *Server) startInModeInternal(ctx context.Context, dir string, creds cred
 			restartMu.Unlock()
 		}()
 		if err := command.Wait(); err != nil {
-			if allowAutoActivate && account != nil && !resume && shouldAutoActivateICloud(diagnostic.Name(), account) {
+			if allowAutoActivate && account != nil && !resume && !s.accountBlockedFromAutoResume(account) && shouldAutoActivateICloud(diagnostic.Name(), account) {
 				restartMu.Lock()
 				saved := restartCreds
 				restartCreds.Password = ""
@@ -1397,6 +1409,9 @@ func lastProcessError(path string) string {
 			continue
 		}
 		// Never forward arbitrary stderr (which can contain credentials).
+		if state := restrictionFromLine(line); state != "" {
+			return accountstate.Message(state)
+		}
 		switch {
 		case strings.Contains(line, "a provisioned device state is required"):
 			return "所选目录缺少有效设备身份，请选择已有账号，或通过添加账号建立身份"
@@ -1406,10 +1421,6 @@ func lastProcessError(path string) string {
 			return "Apple 登录服务暂时不可用（HTTP 503），请稍后重新连接"
 		case strings.Contains(line, "saved login session cannot be restored"), strings.Contains(line, "saved device session was not accepted"), strings.Contains(line, "saved iCloud session was not accepted"), strings.Contains(line, "saved login session is incomplete"):
 			return "Apple 已保存会话失效，请输入当前账号密码重新连接"
-		case strings.Contains(line, "ec=-20755") || strings.Contains(line, "ec=-20970") || strings.Contains(line, "This Apple Account is not active") || strings.Contains(line, "Your account is disabled"):
-			return "该 Apple 账户已被 Apple 风控停用（账户当前未处于激活状态），请前往 iforgot.apple.com 申请恢复访问权限"
-		case strings.Contains(line, "ec=-20209") || strings.Contains(line, "locked for security"):
-			return "该 Apple 账户已因安全原因被锁定，请前往 iforgot.apple.com 解锁后再重新连接"
 		case strings.Contains(line, "ec=-22406") && strings.Contains(line, "correct password"):
 			return "Apple 拒绝了当前密码，请确认使用的是这个账号的最新密码，并关闭密码管理器的旧自动填充"
 		case strings.Contains(line, "ec=-22981") && strings.Contains(line, "tooManyCodesSent=true"):
@@ -1458,17 +1469,7 @@ func (s *Server) accountBlockedFromAutoResume(account *Account) bool {
 	if account == nil || account.Dir == "" {
 		return false
 	}
-	st := s.readStatusFrom(account.Dir)
-	if st.State == "account_disabled" || st.State == "account_locked" {
-		return true
-	}
-	if st.State == "failed" {
-		detail := lastProcessError(filepath.Join(account.Dir, "daemon.err.log"))
-		if strings.Contains(detail, "已被 Apple 风控停用") || strings.Contains(detail, "因安全原因被锁定") {
-			return true
-		}
-	}
-	return false
+	return accountstate.Restricted(readWorkerStatus(account.Dir).State)
 }
 
 func (s *Server) Bootstrap(ctx context.Context, appleID, password string, resumeAccounts bool) {
@@ -1701,6 +1702,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			var result control.Result
+			if state := readWorkerStatus(dir).State; accountstate.Restricted(state) {
+				json.NewEncoder(w).Encode(control.Result{Stage: strings.ReplaceAll(state, "_", "-"), Message: accountstate.Message(state)})
+				return
+			}
+			if action.Action == "family-add-self" {
+				id := strings.TrimSpace(action.Code)
+				if organizer := s.lookup(id); id == "" || organizer == nil || s.accountBlockedFromAutoResume(organizer) {
+					json.NewEncoder(w).Encode(control.Result{Stage: "family-binding", Message: "组织者账户当前不可用"})
+					return
+				}
+			}
 			if action.Action == "local-device-code" {
 				result = s.localDeviceCodeAction(r.Context(), selected)
 				json.NewEncoder(w).Encode(result)

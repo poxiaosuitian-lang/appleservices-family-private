@@ -9,6 +9,7 @@ import (
 	"github.com/Laky-64/appleservices/anisette"
 	"github.com/Laky-64/appleservices/gsa"
 	"github.com/Laky-64/appleservices/icloud"
+	"github.com/Laky-64/appleservices/internal/accountstate"
 )
 
 type loginBackend interface {
@@ -238,6 +239,16 @@ func (l *Login) NeedsTwoFactor() bool { return l.needsTwoFactor }
 // Apple did not accept. It intentionally excludes authenticated response details.
 var ErrLocalCodeRequest = errors.New("appleservices: local device challenge request failed; manual verification required")
 
+// Retain only a terminal GSA code. A generic manual-verification prompt
+// would invite more attempts, while the original error can contain secrets.
+func localVerificationFailure(err, fallback error) error {
+	var auth *gsa.AuthenticationError
+	if errors.As(err, &auth) && accountstate.FromCode(auth.Code) != "" {
+		return &gsa.AuthenticationError{Operation: "validate", Code: auth.Code}
+	}
+	return fallback
+}
+
 // CompleteLocalTwoFactor makes at most one attempt for an existing account's
 // trusted-device challenge. First-time accounts and SMS challenges stay manual.
 // The provider must use this account directory's native device identity.
@@ -252,14 +263,14 @@ func (l *Login) CompleteLocalTwoFactor(codeProvider func() (string, error)) (boo
 	}
 	l.localCodeTried = true
 	if err := l.RequestCode(TrustedDevice); err != nil {
-		return true, ErrLocalCodeRequest
+		return true, localVerificationFailure(err, ErrLocalCodeRequest)
 	}
 	code, err := codeProvider()
 	if err != nil {
 		return true, errors.New("appleservices: local device code unavailable; manual verification required")
 	}
 	if err := l.SubmitCode(TrustedDevice, code); err != nil {
-		return true, errors.New("appleservices: local device verification did not complete; manual verification required")
+		return true, localVerificationFailure(err, errors.New("appleservices: local device verification did not complete; manual verification required"))
 	}
 	return true, nil
 }

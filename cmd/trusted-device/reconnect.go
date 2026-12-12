@@ -11,6 +11,7 @@ import (
 	"github.com/Laky-64/appleservices"
 	"github.com/Laky-64/appleservices/gsa"
 	"github.com/Laky-64/appleservices/icloud"
+	"github.com/Laky-64/appleservices/internal/accountstate"
 )
 
 type loginPasswordStore interface {
@@ -58,7 +59,9 @@ func resumeWithReconnect[T startupLogin](ctx context.Context, resume, fresh func
 		// startup on an interactive 2FA prompt; gate.blocked prevents retries.
 		return login, true, nil
 	}
-	if err != nil {
+	// A successful iCloud check cannot override a restriction returned by
+	// the separate device authentication attempt.
+	if err != nil || accountTerminalState(freshErr) != "" {
 		return zero, false, freshErr
 	}
 	gate.deferHandshakeRetry(freshErr, time.Now())
@@ -69,8 +72,10 @@ func resumeWithReconnect[T startupLogin](ctx context.Context, resume, fresh func
 }
 
 func renewWithReconnect(begin, fresh func() (maintainedLogin, error), accountID string, registration appleservices.DeviceRegistration, register bool, password string, gate *reconnectGate) (maintainedLogin, []appleservices.AccountDevice, error) {
+	gate.fallbackReason = ""
 	login, devices, err := renewSessionMode(begin, accountID, registration, register)
 	if gate.allow(err, password) {
+		gate.fallbackReason = renewalDiagnostic(err)
 		gate.recovering = true
 		candidate, loginErr := fresh()
 		if loginErr != nil {
@@ -191,10 +196,11 @@ func sessionAuthenticationRejected(err error) bool {
 }
 
 type reconnectGate struct {
-	blocked    bool
-	recovering bool
-	retryAt    time.Time
-	retries    int
+	fallbackReason string
+	blocked        bool
+	recovering     bool
+	retryAt        time.Time
+	retries        int
 }
 
 // Only a failed handshake without a definitive response gets another password
@@ -215,7 +221,7 @@ func (g *reconnectGate) deferHandshakeRetry(err error, now time.Time) {
 }
 
 func (g *reconnectGate) allow(err error, password string) bool {
-	if password == "" || (!sessionAuthenticationRejected(err) && !errors.Is(err, errDeviceSessionExpired)) {
+	if password == "" || accountTerminalState(err) != "" || (!sessionAuthenticationRejected(err) && !errors.Is(err, errDeviceSessionExpired)) {
 		return false
 	}
 	if g.blocked && (g.retryAt.IsZero() || time.Now().Before(g.retryAt)) {
@@ -226,22 +232,13 @@ func (g *reconnectGate) allow(err error, password string) bool {
 	return true
 }
 
-// accountTerminalState classifies permanent Apple account states where
-// automatic background renewal must stop until the account owner resolves
-// the restriction on iforgot.apple.com.
+// Terminal for this worker, not necessarily permanent for the account.
 func accountTerminalState(err error) string {
 	var auth *gsa.AuthenticationError
 	if !errors.As(err, &auth) {
 		return ""
 	}
-	switch auth.Code {
-	case -20755, -20970:
-		return "account_disabled"
-	case -20209:
-		return "account_locked"
-	default:
-		return ""
-	}
+	return accountstate.FromCode(auth.Code)
 }
 
 // Log only error classes and numeric response codes, including wrapped GSA errors.
@@ -254,6 +251,8 @@ func renewalDiagnostic(err error) string {
 	switch {
 	case errors.As(err, &auth):
 		return fmt.Sprintf("gsa http=%d code=%d", auth.HTTPStatus, auth.Code)
+	case errors.Is(err, errDeviceSessionExpired), errors.Is(err, appleservices.ErrDeviceIdentityRefreshRequired):
+		return "device_session_expired"
 	case errors.As(err, &device):
 		if device.Transport {
 			return "devices transport=" + device.TransportFailureKind()

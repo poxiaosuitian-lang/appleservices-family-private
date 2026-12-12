@@ -12,6 +12,7 @@ import (
 	"github.com/Laky-64/appleservices"
 	"github.com/Laky-64/appleservices/gsa"
 	"github.com/Laky-64/appleservices/icloud"
+	"github.com/Laky-64/appleservices/internal/accountstate"
 	"github.com/Laky-64/appleservices/internal/buildinfo"
 	"github.com/Laky-64/appleservices/internal/control"
 )
@@ -155,6 +156,29 @@ type runtimeStatus struct {
 	LastUnsupportedNoticeAt time.Time      `json:"last_unsupported_notice_at,omitempty"`
 	PushIssue               string         `json:"push_issue,omitempty"`
 	FailureStage            string         `json:"failure_stage,omitempty"`
+}
+
+func (s *runtimeStatus) finish(runErr error) {
+	s.Running, s.PushConnected, s.Authenticated = false, false, false
+	if terminal := accountTerminalState(runErr); terminal != "" {
+		s.State = terminal
+	}
+	switch {
+	case accountstate.Restricted(s.State):
+		// Persist the restriction after closing APS. A generic stopped/failed
+		// state would make the next dashboard startup retry a saved login.
+		s.VerificationRequired = false
+		s.PushIssue = ""
+	case s.State == "verification_required":
+		// Preserve the interactive prompt for the next dashboard visit.
+	default:
+		if runErr != nil {
+			s.FailureStage, s.State = s.State, "failed"
+		} else {
+			s.State = "stopped"
+		}
+		s.VerificationRequired = false
+	}
 }
 
 func (s *runtimeStatus) setDevices(devices []appleservices.AccountDevice, name string) {

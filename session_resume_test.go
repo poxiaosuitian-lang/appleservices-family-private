@@ -103,6 +103,15 @@ func TestDelegateCheckpointWriteFailureIsReported(t *testing.T) {
 	}
 }
 
+func TestLocalVerificationPreservesOnlyRestrictionCode(t *testing.T) {
+	rejected := &gsa.AuthenticationError{Code: -20755, ServerMessage: "private", Protocol: "private"}
+	err := localVerificationFailure(errors.Join(errors.New("private"), rejected), ErrLocalCodeRequest)
+	var auth *gsa.AuthenticationError
+	if !errors.As(err, &auth) || auth.Code != rejected.Code || auth.ServerMessage != "" || strings.Contains(auth.Explain(), "private") {
+		t.Fatal("restriction lost or private diagnostic exposed")
+	}
+}
+
 func TestLocalTwoFactorOnlyUsesBoundExistingDeviceChallengeOnce(t *testing.T) {
 	for _, name := range []string{"accepted", "rejected", "new-account", "other-account", "other-adsid", "sms", "missing-identity"} {
 		t.Run(name, func(t *testing.T) {

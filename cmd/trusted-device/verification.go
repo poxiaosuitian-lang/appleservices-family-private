@@ -2,9 +2,11 @@ package main
 
 import (
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/Laky-64/appleservices"
+	"github.com/Laky-64/appleservices/internal/accountstate"
 	"github.com/Laky-64/appleservices/internal/control"
 )
 
@@ -64,10 +66,14 @@ type pendingVerificationLogin interface {
 	SubmitCode(appleservices.TwoFactorMethod, string) error
 }
 
+func restrictionResult(state string) control.Result {
+	return control.Result{Stage: strings.ReplaceAll(state, "_", "-"), Message: accountstate.Message(state)}
+}
+
 // A pending challenge accepts manual verification, but never exposes raw local
 // codes as a way around CompleteLocalTwoFactor's eligibility and retry guards.
-func pendingVerificationAction(login pendingVerificationLogin, factor appleservices.TwoFactorMethod, action, code string, lastSent *time.Time, now time.Time) (control.Result, bool) {
-	result := control.Result{}
+// Only a terminal account restriction ends the challenge with an error.
+func pendingVerificationAction(login pendingVerificationLogin, factor appleservices.TwoFactorMethod, action, code string, lastSent *time.Time, now time.Time) (result control.Result, completed bool, restriction error) {
 	device := factor == appleservices.TrustedDevice
 	switch action {
 	case "code":
@@ -81,7 +87,10 @@ func pendingVerificationAction(login pendingVerificationLogin, factor appleservi
 			result.Message = "当前为受信任设备验证；如需短信，请重新连接并选择短信验证码"
 		} else if now.Sub(*lastSent) < time.Minute {
 			result.Message = "请间隔一分钟再重发短信"
-		} else if login.RequestCode(factor) != nil {
+		} else if err := login.RequestCode(factor); err != nil {
+			if state := accountTerminalState(err); state != "" {
+				return restrictionResult(state), false, err
+			}
 			result.Message = "短信发送失败，请稍后重试"
 		} else {
 			*lastSent = now
@@ -89,10 +98,13 @@ func pendingVerificationAction(login pendingVerificationLogin, factor appleservi
 		}
 	case "submit-sms":
 		if err := login.SubmitCode(factor, code); err != nil {
-			result.Message = "验证码未被接受：" + err.Error()
+			if state := accountTerminalState(err); state != "" {
+				return restrictionResult(state), false, err
+			}
+			result.Message = "验证码未被接受，请检查后重新输入"
 		} else {
 			result.OK, result.Message = true, "验证码已验证，正在完成登录"
-			return result, true
+			return result, true, nil
 		}
 	default:
 		if device {
@@ -101,5 +113,5 @@ func pendingVerificationAction(login pendingVerificationLogin, factor appleservi
 			result.Message = "请先完成短信验证"
 		}
 	}
-	return result, false
+	return result, false, nil
 }

@@ -23,6 +23,9 @@ const web = path.join(__dirname, '../internal/dashboard/web');
     await page.route('**/*', async route => {
       const url = new URL(route.request().url());
       if (url.hostname !== 'dashboard.test') return route.abort();
+      if (url.pathname === '/api/proxy' && route.request().method() === 'GET') {
+        return route.fulfill({ json: { configured: false } });
+      }
       if (url.pathname === '/api/view') {
         const selected = url.searchParams.get('account') || 'fixture-0';
         views.push(selected);
@@ -50,6 +53,41 @@ const web = path.join(__dirname, '../internal/dashboard/web');
     await page.waitForFunction(() => current?.selected === 'fixture-0' && !pollRequest);
 
     const initial = snapshot('fixture-0');
+    // A saved iCloud checkpoint must not refresh in the background after
+    // the worker reports a restriction, even if the timer is already queued.
+    for (const [state, label] of [['account_inactive', '非活跃'], ['account_disabled', '已停用'], ['account_locked', '已锁定']]) {
+      const view = structuredClone(initial);
+      Object.assign(view.status, { state, running: false, authenticated: false, verification_required: true });
+      Object.assign(view.accounts[0], { state, running: false, authenticated: false, icloud_activated: true });
+      Object.assign(view, {
+        icloud_activated: true, storage: { total_bytes: 100, used_bytes: 0, available_bytes: 100 },
+        storage_stale: true, storage_checked_at: '2025-01-01T00:00:00Z', storage_plan: { plans: [] },
+        storage_plan_stale: true, storage_plan_checked_at: '2025-01-01T00:00:00Z'
+      });
+      await page.evaluate(v => {
+        scheduleAutoRefresh(v, true);
+        if (autoRefreshScheduled) throw new Error('restricted account scheduled a refresh');
+        const healthy = structuredClone(v);
+        healthy.status = { running: true, authenticated: true, state: 'online' };
+        render(healthy);
+        if (!autoRefreshScheduled) throw new Error('missing pending refresh in test fixture');
+        render(v);
+      }, view);
+      await page.waitForFunction(() => !autoRefreshScheduled);
+      assert.equal(await page.locator('#statusBadge').innerText(), label);
+      assert((await page.locator('#accountList .account-item').first().innerText()).includes(label));
+      assert.match(await page.locator('#sessionDescription').innerText(), /iforgot\.apple\.com/);
+      assert.equal(await page.locator('#renewState').innerText(), '已暂停');
+      for (const id of ['storageCacheNote', 'planCacheNote']) assert.match(await page.locator('#' + id).textContent(), /本地缓存/);
+      for (const id of ['storageButton', 'familyRefreshButton', 'codeButton']) assert(await page.locator('#' + id).isDisabled());
+      assert.equal(await page.locator('#smsPanel').evaluate(e => e.hidden), true);
+      assert.deepEqual(mutations, []);
+    }
+    assert.equal(await page.evaluate(() => {
+      const key = autoRefreshKey('storage', 'orphan');
+      localStorage.setItem(autoRefreshAttemptKey(key), JSON.stringify({status: 'refreshing', at: Date.now() - 151000}));
+      return autoRefreshAttempted(key);
+    }), false);
     for (const state of ['verification_required', 'reconnect_required', 'awaiting_device_code', 'auto_reconnecting']) {
       const view = structuredClone(initial);
       const challenge = state === 'awaiting_device_code';

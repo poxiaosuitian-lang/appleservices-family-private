@@ -350,7 +350,7 @@ func TestStartupResumeAutomaticallyReauthenticatesExpiredDeviceSession(t *testin
 	})
 }
 
-func TestAccountTerminalStateClassifiesDisabledAndLocked(t *testing.T) {
+func TestAccountTerminalStateClassifiesInactiveDisabledAndLocked(t *testing.T) {
 	for _, tc := range []struct {
 		err  error
 		want string
@@ -359,12 +359,72 @@ func TestAccountTerminalStateClassifiesDisabledAndLocked(t *testing.T) {
 		{errors.New("network timeout"), ""},
 		{&gsa.AuthenticationError{Code: -20101}, ""},
 		{&gsa.AuthenticationError{HTTPStatus: 503}, ""},
-		{&gsa.AuthenticationError{Code: -20755}, "account_disabled"},
+		{&gsa.AuthenticationError{Code: -20755}, "account_inactive"},
 		{fmt.Errorf("wrapped: %w", &gsa.AuthenticationError{Code: -20970}), "account_disabled"},
 		{&gsa.AuthenticationError{Code: -20209}, "account_locked"},
 	} {
 		if got := accountTerminalState(tc.err); got != tc.want {
 			t.Fatalf("accountTerminalState(%v) = %q, want %q", tc.err, got, tc.want)
+		}
+	}
+}
+
+func TestRestrictionOverridesValidStorageDuringResume(t *testing.T) {
+	for _, code := range []int64{-20755, -20970, -20209} {
+		rejection := &gsa.AuthenticationError{Code: code, ServerMessage: "private"}
+		saved := &quotaCheckedLogin{fakeMaintainedLogin: fakeMaintainedLogin{
+			account: "owner", listErr: &gsa.DeviceRequestError{HTTPStatus: 401},
+		}}
+		var gate reconnectGate
+		got, resumed, err := resumeWithReconnect(context.Background(),
+			func() (*quotaCheckedLogin, error) { return saved, nil },
+			func() (*quotaCheckedLogin, error) { return nil, fmt.Errorf("authentication: %w", rejection) },
+			"fixture", &gate)
+		if got != nil || resumed || !errors.Is(err, rejection) || !gate.blocked || !gate.retryAt.IsZero() {
+			t.Fatal("a restricted account was resumed or scheduled for retry")
+		}
+	}
+}
+
+func TestInterruptedRenewalThenInactiveAccount(t *testing.T) {
+	var gate reconnectGate
+	var calls int
+	rejected := &gsa.AuthenticationError{Code: -20755, ServerMessage: "private"}
+	fresh := func() (maintainedLogin, error) { calls++; return nil, rejected }
+	failure := &gsa.DeviceRequestError{Transport: true}
+	begin := func() (maintainedLogin, error) { return nil, failure }
+	_, _, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, false, "fixture", &gate)
+	if !transientLoginFailure(err) || calls != 0 || gate.fallbackReason != "" {
+		t.Fatal("interrupted transport triggered password authentication")
+	}
+	failure = &gsa.DeviceRequestError{HTTPStatus: 401}
+	_, _, err = renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, false, "fixture", &gate)
+	if accountTerminalState(err) != "account_inactive" || calls != 1 || gate.fallbackReason != "devices http=401 code=0" || !gate.blocked || !gate.retryAt.IsZero() {
+		t.Fatal("lost the explicit authentication failure or its trigger")
+	}
+	if gate.allow(failure, "fixture") || (&reconnectGate{}).allow(errors.Join(failure, rejected), "fixture") {
+		t.Fatal("a terminal rejection permitted another automatic attempt")
+	}
+}
+
+func TestWorkerShutdownPreservesRestrictionAndClearsLiveFlags(t *testing.T) {
+	for _, test := range []struct {
+		state string
+		err   error
+		want  string
+	}{
+		{"signing_in", &gsa.AuthenticationError{Code: -20755}, "account_inactive"},
+		{"account_inactive", nil, "account_inactive"},
+		{"account_locked", io.EOF, "account_locked"},
+		{"account_disabled", nil, "account_disabled"},
+		{"online", nil, "stopped"},
+		{"signing_in", io.EOF, "failed"},
+		{"verification_required", nil, "verification_required"},
+	} {
+		st := runtimeStatus{State: test.state, Running: true, PushConnected: true, Authenticated: true, VerificationRequired: true}
+		st.finish(test.err)
+		if st.State != test.want || st.Running || st.Authenticated || st.PushConnected || st.VerificationRequired != (test.want == "verification_required") {
+			t.Errorf("shutdown from %q produced invalid state %q", test.state, st.State)
 		}
 	}
 }

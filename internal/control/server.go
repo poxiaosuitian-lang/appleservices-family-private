@@ -165,7 +165,13 @@ func New(dir string) (*Server, error) {
 	return s, nil
 }
 func (s *Server) Close() {
-	s.http.Close()
+	// The last command may be reporting an account restriction that stops the
+	// worker. Let its response flush before closing outstanding connections.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := s.http.Shutdown(ctx); err != nil {
+		s.http.Close()
+	}
 	path := filepath.Join(s.dir, "control.json")
 	var record Record
 	data, _ := os.ReadFile(path)

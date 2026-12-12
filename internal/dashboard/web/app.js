@@ -59,7 +59,12 @@ function releaseAutoRefreshLease(account) {
   } catch {}
 }
 function autoRefreshAttemptStatus(key) {
-  try { const value = JSON.parse(localStorage.getItem(autoRefreshAttemptKey(key)) || '{}'); return value.status || ''; } catch { return ''; }
+  try {
+    const value = JSON.parse(localStorage.getItem(autoRefreshAttemptKey(key)) || '{}');
+    // An interrupted tab must not leave the cache marked busy indefinitely.
+    if (value.status === 'refreshing' && !(Number(value.at) + 150000 > Date.now())) return '';
+    return value.status || '';
+  } catch { return ''; }
 }
 function autoRefreshAttempted(key) { return !!autoRefreshAttemptStatus(key); }
 function markAutoRefreshAttempt(key, status = 'refreshing') {
@@ -246,6 +251,7 @@ function renderDevices(devices, status = current?.status || {}) {
 function gib(value) { return value ? (value / 1073741824).toLocaleString('zh-CN', { maximumFractionDigits: 0 }) + 'GB' : '—'; }
 function autoRefreshKey(kind, checkedAt) { return selectedAccount + '|' + kind + '|' + (checkedAt || 'none'); }
 function cacheLabel(kind, checkedAt, stale) {
+  if (restrictionLabel(current?.status?.state)) return '本地缓存 · ' + time(checkedAt);
   if (!stale) return '已保存 · ' + (checkedAt ? time(checkedAt) : '刚刚');
   const key = autoRefreshKey(kind, checkedAt), state = autoRefreshState.get(key) || autoRefreshAttemptStatus(key);
   if (state === 'refreshing') return '正在后台核验 Apple…';
@@ -547,7 +553,7 @@ function renderOrganizerOptions(accounts, selected) {
   placeholder.textContent = '选择母号';
   select.append(placeholder);
   for (const account of accounts) {
-    if (account.id === selected || !account.icloud_activated || !isMotherAccount(account)) continue;
+    if (account.id === selected || !account.icloud_activated || restrictionLabel(account.state) || !isMotherAccount(account)) continue;
     const option = document.createElement('option');
     option.value = account.id;
     option.textContent = (account.name || account.id) + ' · 母号';
@@ -574,8 +580,16 @@ function renderFamilyMemberOptions(accounts, organizerID) {
 }
 
 const codeEntryStates = new Set(['awaiting_sms', 'awaiting_existing_sms', 'awaiting_device_code', 'awaiting_account_validation']);
+function restrictionLabel(state) {
+  switch (state) {
+    case 'account_inactive': return '非活跃';
+    case 'account_disabled': return '已停用';
+    case 'account_locked': return '已锁定';
+    default: return '';
+  }
+}
 function needsReconnect(state) {
-  return state === 'reconnect_required' || state === 'verification_required' || state === 'account_disabled' || state === 'account_locked';
+  return state === 'reconnect_required' || state === 'verification_required' || !!restrictionLabel(state);
 }
 
 function renderAccounts(view) {
@@ -622,12 +636,12 @@ function renderAccounts(view) {
     const small = document.createElement('small');
     const partial = deviceVerificationNeeded(account);
     const pendingHint = account.has_pending ? (account.pending_kind === 'unlock' ? '待审批解锁' : '待审批请求') : '';
-    const baseState = account.state === 'account_disabled' ? '已停用' : account.state === 'account_locked' ? '已锁定' : partial ? '设备需验证' : account.running ? (account.authenticated ? '在线' : needsReconnect(account.state) ? '需重连' : codeEntryStates.has(account.state) ? '待验证' : '连接中') : account.icloud_activated ? 'iCloud 已激活' : '已停止';
+    const baseState = restrictionLabel(account.state) || (partial ? '设备需验证' : account.running ? (account.authenticated ? '在线' : needsReconnect(account.state) ? '需重连' : codeEntryStates.has(account.state) ? '待验证' : '连接中') : account.icloud_activated ? 'iCloud 已激活' : '已停止');
     const state = pendingHint ? pendingHint + ' · ' + baseState : baseState;
     small.textContent = account.family_organizer ? '家庭组织者 · ' + state : child ? '家庭成员 · ' + state : organizer ? 'iCloud+ · ' + state : account.running && account.authenticated && !partial && !pendingHint ? '在线工作区' : state;
     copy.append(strong, small);
     const dot = document.createElement('i');
-    dot.className = account.has_pending ? 'waiting' : account.running && account.authenticated && !partial ? 'on' : account.running ? 'waiting' : account.icloud_activated ? 'activated' : '';
+    dot.className = restrictionLabel(account.state) || account.has_pending ? 'waiting' : account.running && account.authenticated && !partial ? 'on' : account.running ? 'waiting' : account.icloud_activated ? 'activated' : '';
     item.append(avatar, copy, dot);
     item.addEventListener('click', () => {
       selectedAccount = account.id;
@@ -724,7 +738,7 @@ function renderLoginState() {
 }
 
 function scheduleAutoRefresh(view, activated) {
-  if (busy || document.querySelector('dialog[open]') || autoRefreshScheduled || !activated) return;
+  if (busy || document.querySelector('dialog[open]') || autoRefreshScheduled || !activated || restrictionLabel(view.status?.state)) return;
   const candidates = [];
   if (view.storage && view.storage_stale) candidates.push({ kind: 'storage', action: 'storage-info', checkedAt: view.storage_checked_at });
   if (view.storage_plan && view.storage_plan_stale) candidates.push({ kind: 'plan', action: 'storage-plan', checkedAt: view.storage_plan_checked_at });
@@ -740,7 +754,7 @@ function scheduleAutoRefresh(view, activated) {
   if (target.kind === 'plan') renderPlans(view.storage_plan, { checkedAt: view.storage_plan_checked_at, stale: true });
   window.setTimeout(() => {
     autoRefreshScheduled = false;
-    if (account !== selectedAccount || busy || document.querySelector('dialog[open]')) {
+    if (account !== selectedAccount || restrictionLabel(current?.status?.state) || busy || document.querySelector('dialog[open]')) {
       autoRefreshState.delete(key);
       clearAutoRefreshAttempt(key);
       releaseAutoRefreshLease(account);
@@ -804,6 +818,9 @@ function renderSecurityQuestions(view, ready) {
 
 function render(view) {
   if (view === current && selectedAccount && view?.selected && view.selected !== selectedAccount) return;
+  const restrictedLabel = restrictionLabel(view.status?.state);
+  const accountRestricted = !!restrictedLabel;
+  const restrictionChanged = restrictedLabel !== restrictionLabel(current?.status?.state);
   current = view;
   renderLoginState();
   selectedAccount = view.selected || selectedAccount;
@@ -814,14 +831,14 @@ function render(view) {
     else updateFamilyCacheMeta(view.family_checked_at, view.family_stale, true);
   } else if (familyAccount === selectedAccount && familyInfo) renderFamily(null);
   if (view.storage) {
-    if (storageAccount !== selectedAccount || storageCheckedAt !== view.storage_checked_at) renderStorage(view.storage, { checkedAt: view.storage_checked_at, stale: view.storage_stale });
+    if (restrictionChanged || storageAccount !== selectedAccount || storageCheckedAt !== view.storage_checked_at || $('storageCacheNote').textContent !== cacheLabel('storage', view.storage_checked_at, view.storage_stale)) renderStorage(view.storage, { checkedAt: view.storage_checked_at, stale: view.storage_stale });
   } else if (storageAccount === selectedAccount && storageCheckedAt) renderStorage(null);
   if (view.storage_plan) {
-    if (planAccount !== selectedAccount || planCheckedAt !== view.storage_plan_checked_at) renderPlans(view.storage_plan, { checkedAt: view.storage_plan_checked_at, stale: view.storage_plan_stale });
+    if (restrictionChanged || planAccount !== selectedAccount || planCheckedAt !== view.storage_plan_checked_at || $('planCacheNote').textContent !== cacheLabel('plan', view.storage_plan_checked_at, view.storage_plan_stale)) renderPlans(view.storage_plan, { checkedAt: view.storage_plan_checked_at, stale: view.storage_plan_stale });
   } else if (planAccount === selectedAccount && planCheckedAt) renderPlans(null);
   renderActivation(view);
 
-  const status = view.status || {}, online = status.running && status.authenticated, activated = !!view.icloud_activated, reconnectRequired = !online && needsReconnect(status.state), waiting = status.verification_required && !reconnectRequired, running = status.running || view.launching, starting = running && !online && !waiting && !reconnectRequired;
+  const status = view.status || {}, online = !accountRestricted && status.running && status.authenticated, activated = !accountRestricted && !!view.icloud_activated, reconnectRequired = !online && needsReconnect(status.state), waiting = status.verification_required && !reconnectRequired, running = status.running || view.launching, starting = running && !online && !waiting && !reconnectRequired;
   const partial = deviceVerificationNeeded(status);
   renderAppPassword(view, online);
   $('serverSyncButton').disabled = !online || !view.control_ready;
@@ -899,7 +916,8 @@ function render(view) {
     starting: '正在建立后台连接',
     failed: '后台登录未完成',
     refresh_failed: '登录刷新暂未完成',
-    account_disabled: 'Apple 账户已被停用',
+    account_inactive: 'Apple 账户当前处于非活跃状态',
+    account_disabled: 'Apple 账户已停用',
     account_locked: 'Apple 账户已因安全原因被锁定',
     auto_reconnecting: '正在自动重新登录',
     verification_required: '需要重新连接账户',
@@ -913,7 +931,7 @@ function render(view) {
     verifying_pairing: '正在验证设备配对'
   };
   $('sessionTitle').textContent = online ? (status.push_issue === 'reconnecting' ? '登录正常 · 推送重连中' : status.state === 'refresh_failed' ? '已登录 · 续期暂未完成' : '登录持续在线') : (view.launching && !status.running ? '正在连接 Apple' : (titles[status.state] || (status.state === 'failed' && !activated ? '后台异常停止' : starting ? '正在连接 Apple' : waiting ? '需要短信验证' : activated ? 'iCloud 已激活' : '连接你的 Apple 账户')));
-  $('sessionDescription').textContent = online ? (status.push_issue === 'reconnecting' ? '正在恢复推送连接…' : '') : view.launching && !status.running ? (view.message || '') : status.state === 'account_disabled' ? '该 Apple 账户已被 Apple 停用，后台已暂停自动续期与恢复轮询；请前往 iforgot.apple.com 处理。' : status.state === 'account_locked' ? '该 Apple 账户已被安全锁定，后台已暂停自动续期与恢复轮询；请先前往 iforgot.apple.com 解锁后再重新连接。' : reconnectRequired ? '自动续期未完成，可点击“重新连接”恢复登录。' : waiting ? (localVerificationRequestFailed ? '验证码发送请求未完成；请在受信任设备上获取验证码，或改用短信验证。' : localVerificationFailed ? '本机验证未完成，请使用受信任设备或短信验证码。' : deviceCode ? '请使用已登录该账号的受信任 Apple 设备上的验证码完成验证。' : status.state === 'awaiting_existing_sms' ? '请填写此前已经收到的短信验证码；本次不会再次发送。' : '请使用绑定手机号收到的验证码完成登录。') : status.state === 'failed' ? '本次登录未完成，请重新连接。' : '';
+  $('sessionDescription').textContent = online ? (status.push_issue === 'reconnecting' ? '正在恢复推送连接…' : '') : view.launching && !status.running ? (view.message || '') : accountRestricted ? '已暂停后台操作。请前往 iforgot.apple.com 请求访问，恢复后再重新连接。' : reconnectRequired ? '自动续期未完成，可点击“重新连接”恢复登录。' : waiting ? (localVerificationRequestFailed ? '验证码发送请求未完成；请在受信任设备上获取验证码，或改用短信验证。' : localVerificationFailed ? '本机验证未完成，请使用受信任设备或短信验证码。' : deviceCode ? '请使用已登录该账号的受信任 Apple 设备上的验证码完成验证。' : status.state === 'awaiting_existing_sms' ? '请填写此前已经收到的短信验证码；本次不会再次发送。' : '请使用绑定手机号收到的验证码完成登录。') : status.state === 'failed' ? '本次登录未完成，请重新连接。' : '';
 
   if (partial) {
     $('sessionTitle').textContent = 'iCloud 在线 · 设备管理需验证';
@@ -948,10 +966,9 @@ function render(view) {
   $('statusBadge').className = 'status-badge' + (partial ? ' waiting' : online ? ' online' : waiting || starting ? ' waiting' : '');
   $('statusBadge').replaceChildren();
   const dot = document.createElement('i');
-  const accountRestricted = status.state === 'account_disabled' || status.state === 'account_locked';
-  $('statusBadge').append(dot, document.createTextNode(status.state === 'account_disabled' ? '已停用' : status.state === 'account_locked' ? '已锁定' : partial ? '设备需验证' : online ? '在线' : reconnectRequired ? '需重连' : waiting ? '待验证' : starting ? '连接中' : '未连接'));
+  $('statusBadge').append(dot, document.createTextNode(restrictedLabel || (partial ? '设备需验证' : online ? '在线' : reconnectRequired ? '需重连' : waiting ? '待验证' : starting ? '连接中' : '未连接')));
 
-  $('authState').textContent = status.state === 'account_disabled' ? '账户已停用' : status.state === 'account_locked' ? '账户已锁定' : partial ? '仅 iCloud 已认证' : online ? '已认证' : reconnectRequired ? '需重连' : waiting ? '等待验证' : starting ? '认证中' : '未登录';
+  $('authState').textContent = restrictedLabel || (partial ? '仅 iCloud 已认证' : online ? '已认证' : reconnectRequired ? '需重连' : waiting ? '等待验证' : starting ? '认证中' : '未登录');
   $('pushState').textContent = status.push_connected ? '已连接' : status.push_issue === 'reconnecting' ? '重连中' : '未连接';
   const refreshMins = Number(view.refresh_interval_minutes) || 120;
   const refreshLabel = refreshMins >= 60 && refreshMins % 60 === 0 ? `每 ${refreshMins / 60} 小时` : `每 ${refreshMins} 分钟`;
@@ -966,7 +983,7 @@ function render(view) {
   $('sidebarAccount').append(sub);
 
   $('startButton').hidden = running && !reconnectRequired;
-  $('startButton').textContent = reconnectRequired || status.state === 'failed' ? '重新连接' : '连接账户';
+  $('startButton').textContent = accountRestricted ? '恢复后重连' : reconnectRequired || status.state === 'failed' ? '重新连接' : '连接账户';
   $('startButton').disabled = busy || starting;
   $('reloginButton').hidden = !running || reconnectRequired;
   $('reloginButton').disabled = busy || starting;
@@ -975,12 +992,12 @@ function render(view) {
   $('stopButton').hidden = !status.running;
   $('stopButton').disabled = busy;
 
-  $('sessionHint').textContent = online ? '上次续期 ' + time(status.last_refresh_at) : '';
+  $('sessionHint').textContent = (online || accountRestricted) && time(status.last_refresh_at) !== '—' ? '上次续期 ' + time(status.last_refresh_at) : '';
   $('deviceCount').textContent = status.device_count || '—';
   $('navCount').textContent = status.device_count || '—';
 
   const storageRefreshing = autoRefreshAttemptStatus(autoRefreshKey('storage', view.storage_checked_at)) === 'refreshing';
-  const offlineCode = !!view.local_code_available && !status.running;
+  const offlineCode = !accountRestricted && !!view.local_code_available && !status.running;
   $('codeButton').textContent = offlineCode ? '显示本机验证码' : '显示验证码';
   $('codeButton').disabled = busy || (!offlineCode && (!view.control_ready || !view.code_ready || !online || partial));
   $('devicesButton').disabled = busy || !online || !view.control_ready;
@@ -1007,9 +1024,9 @@ function render(view) {
   $('familyOrganizer').disabled = busy || !online || !!selectedFamily?.member || selectedIsMother(view);
   $('familyAddButton').disabled = busy || !online || !view.control_ready || !!selectedFamily?.member || selectedIsMother(view) || !$('familyOrganizer').value;
   $('familyJoinStorageButton').disabled = busy || !activated || !selectedFamily?.member || !selectedFamily?.storage_known || !selectedFamily?.storage_available || selectedFamily?.storage_participating;
-  $('familyRemoveMember').disabled = busy || !selectedFamily?.organizer;
-  $('familyRemoveButton').disabled = busy || !selectedFamily?.organizer || !$('familyRemoveMember').value;
-  if ($('familyDisbandButton')) $('familyDisbandButton').disabled = busy || !selectedFamily?.organizer || (selectedFamily?.children || 0) > 0;
+  $('familyRemoveMember').disabled = busy || accountRestricted || !selectedFamily?.organizer;
+  $('familyRemoveButton').disabled = busy || accountRestricted || !selectedFamily?.organizer || !$('familyRemoveMember').value;
+  if ($('familyDisbandButton')) $('familyDisbandButton').disabled = busy || accountRestricted || !selectedFamily?.organizer || (selectedFamily?.children || 0) > 0;
 
   const ownHME = hasPaidStorage(view) && !view.storage_stale;
   const hmeEligible = ownHME || (!!selectedFamily?.member && !selectedFamily?.organizer && selectedFamily?.storage_known && selectedFamily?.storage_participating && selectedFamily?.storage_available && selectedFamily?.storage_enabled);
@@ -1093,7 +1110,7 @@ function render(view) {
     activity(pending.kind === 'unlock' ? '收到 Mac 解锁账户请求' : pending.kind === 'circle' ? '收到客户端配对请求' : '收到新的登录请求', pending.received_at);
     lastRequest = pending.id;
   }
-  if (view.message && !running) $('sessionDescription').textContent = view.message;
+  if (view.message && !running && !accountRestricted) $('sessionDescription').textContent = view.message;
   scheduleAutoRefresh(view, activated);
 }
 
@@ -1291,7 +1308,7 @@ async function action(name, extra = {}, options = {}) {
         result.message = '池内账号已加入家庭并启用共享 iCloud+ 储存';
       }
     }
-    if (options.autoKey) autoRefreshState.delete(options.autoKey);
+    if (options.autoKey) { autoRefreshState.delete(options.autoKey); clearAutoRefreshAttempt(options.autoKey); }
     if (result.code && (!result.account_id || result.account_id === actionAccount) && actionAccount === selectedAccount && actionPID === (current?.status?.pid || 0) && actionVerificationContext === verificationContext) showCode(result);
     else if (!options.silent && result.stage === 'device_identity_refresh_required') notice(result.message || '设备管理需要重新验证', true);
     else if (!options.silent && result.message) notice(result.message);
@@ -1305,6 +1322,7 @@ async function action(name, extra = {}, options = {}) {
     if (!options.silent) notice(error.message, true);
   } finally {
     busy = false;
+    if (options.autoKey) releaseAutoRefreshLease(actionAccount);
     document.body.classList.remove('busy');
     if (familyAction) $('familyCard').classList.remove('is-loading');
     if (hmeAction) $('hmeCard').classList.remove('is-loading');

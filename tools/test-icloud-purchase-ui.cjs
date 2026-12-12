@@ -171,7 +171,7 @@ async function scenario(browser, {paid=0, discovered=paid, prepareOK=true, purch
     for(const remember of [false,true]){
       await scenario(browser,{},async(p,c)=>{
         await p.evaluate(()=>openLogin('add'));
-        assert.equal(await p.locator('#rememberPassword').isChecked(),false);
+        assert.equal(await p.locator('#rememberPassword').isChecked(),true);
         assert((await p.locator('#rememberPassword').boundingBox()).width<32);
         await p.locator('#appleID').fill('owner@example.test');
         await p.locator('#password').fill('synthetic-ui-password');
@@ -212,6 +212,6 @@ async function scenario(browser, {paid=0, discovered=paid, prepareOK=true, purch
       await p.waitForFunction(()=>document.getElementById('purchaseButton').textContent==='iCloud+ 已开通');
       assert.equal(await p.evaluate(()=>localStorage.getItem('selected-account')),'fixture-new');
     });
-    console.log('PASS: payment/gift flows, account selection and encrypted-password opt-in (offline)');
+    console.log('PASS: payment/gift flows, account selection and both password retention choices (offline)');
   }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

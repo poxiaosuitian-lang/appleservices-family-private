@@ -22,6 +22,7 @@ import (
 	"github.com/Laky-64/appleservices/aps"
 	"github.com/Laky-64/appleservices/gsa"
 	"github.com/Laky-64/appleservices/icloud"
+	"github.com/Laky-64/appleservices/internal/accountstate"
 	"github.com/Laky-64/appleservices/internal/backgroundexec"
 	"github.com/Laky-64/appleservices/internal/circle"
 	"github.com/Laky-64/appleservices/internal/control"
@@ -37,7 +38,9 @@ func main() {
 		// account, a refused device identity, or a malformed request; the bare
 		// error code alone leaves the operator guessing.
 		var rejection *gsa.AuthenticationError
-		if errors.As(err, &rejection) {
+		if terminal := accountTerminalState(err); terminal != "" {
+			writeRuntimeDiagnostic(os.Stderr, time.Now(), "Login state="+terminal+" error="+renewalDiagnostic(err))
+		} else if errors.As(err, &rejection) {
 			fmt.Fprintln(os.Stderr, "trusted-device:", rejection.Explain())
 		} else {
 			fmt.Fprintln(os.Stderr, "trusted-device:", err)
@@ -194,16 +197,7 @@ func run() (runErr error) {
 	}
 	writeRuntimeDiagnostic(os.Stderr, time.Now(), fmt.Sprintf("Worker starting build=%s modified=%t go=%s", status.Build.Revision, status.Build.Modified, status.Build.GoVersion))
 	defer func() {
-		status.Running, status.PushConnected = false, false
-		status.Authenticated = false
-		if status.State != "verification_required" {
-			if runErr != nil {
-				status.FailureStage, status.State = status.State, "failed"
-			} else {
-				status.State = "stopped"
-			}
-			status.VerificationRequired = false
-		}
+		status.finish(runErr)
 		if err := status.save(*dir); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 		}
@@ -343,7 +337,7 @@ func run() (runErr error) {
 	localAvailable := localADI != nil && !*listenOnly
 	renewalMethod := renewalVerificationMethod(*method, localAvailable)
 	localVerificationTried := false
-	verifyLocal := func(candidate *appleservices.Login, method string) {
+	verifyLocal := func(candidate *appleservices.Login, method string) error {
 		attempted, state, verificationErr := completeLocalVerification(method, localAvailable, candidate, func() (string, error) {
 			codeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			defer cancel()
@@ -351,9 +345,13 @@ func run() (runErr error) {
 		})
 		localVerificationTried = attempted
 		status.LocalVerification = state
+		if accountTerminalState(verificationErr) != "" {
+			return verificationErr
+		}
 		if verificationErr != nil {
 			fmt.Fprintln(os.Stderr, "Local device verification requires manual completion; no automatic retry.")
 		}
+		return nil
 	}
 	startedAsResume := *resumeSession
 	verifiedOnStartup := false
@@ -368,7 +366,7 @@ func run() (runErr error) {
 			func() (*appleservices.Login, error) {
 				candidate, loginErr := appleservices.BeginLogin(appleservices.Credentials{AppleID: appleID, Password: password}, store, options...)
 				if loginErr == nil {
-					verifyLocal(candidate, renewalMethod)
+					loginErr = verifyLocal(candidate, renewalMethod)
 					verifiedOnStartup = true
 				}
 				return candidate, loginErr
@@ -378,6 +376,9 @@ func run() (runErr error) {
 	} else {
 		login, err = appleservices.BeginLogin(appleservices.Credentials{AppleID: appleID, Password: password}, store, options...)
 	}
+	if accountTerminalState(err) != "" {
+		return err
+	}
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -386,7 +387,9 @@ func run() (runErr error) {
 	}
 	input := bufio.NewReader(os.Stdin)
 	if !verifiedOnStartup {
-		verifyLocal(login, *method)
+		if err := verifyLocal(login, *method); err != nil {
+			return err
+		}
 	}
 	if login.NeedsTwoFactor() && *method == "circle" {
 		if panel == nil || !*guiAuth {
@@ -429,9 +432,12 @@ func run() (runErr error) {
 					if command.Context.Err() != nil {
 						continue
 					}
-					result, completed := pendingVerificationAction(login, factor, command.Action.Action, command.Code, &lastSent, time.Now())
+					result, completed, restriction := pendingVerificationAction(login, factor, command.Action.Action, command.Code, &lastSent, time.Now())
 					verified = completed
 					command.Reply <- result
+					if restriction != nil {
+						return restriction
+					}
 				}
 				if stopRequested(*dir, status.PID) {
 					return nil
@@ -489,6 +495,9 @@ func run() (runErr error) {
 		return nil
 	}
 	client, err := login.Client()
+	if accountTerminalState(err) != "" {
+		return err
+	}
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -554,6 +563,9 @@ func run() (runErr error) {
 			})
 		} else {
 			_, storeErr = login.RestoreStorePurchaseSession(ctx)
+		}
+		if accountTerminalState(storeErr) != "" {
+			return storeErr
 		}
 		if storeErr != nil {
 			fmt.Fprintln(os.Stderr, "Saved Store session needs a new check or reconnect; iCloud login is still available.")
@@ -641,18 +653,24 @@ func run() (runErr error) {
 	var renewalPending *appleservices.Login
 	renewalFactor := initialVerificationFactor(renewalMethod)
 	var renewalLastSent time.Time
-	prepareRenewal := func(candidate *appleservices.Login) {
-		verifyLocal(candidate, renewalMethod)
+	prepareRenewal := func(candidate *appleservices.Login) error {
+		if err := verifyLocal(candidate, renewalMethod); err != nil {
+			return err
+		}
 		if !candidate.NeedsTwoFactor() {
-			return
+			return nil
 		}
 		renewalPending = candidate
 		renewalLastSent = time.Now()
 		if !localVerificationTried && renewalMethod != "sms-existing" {
-			if candidate.RequestCode(renewalFactor) != nil {
+			if err := candidate.RequestCode(renewalFactor); err != nil {
+				if accountTerminalState(err) != "" {
+					return err
+				}
 				status.LocalVerification = localVerificationRequestFailed
 			}
 		}
+		return nil
 	}
 	beginRenewal := func() (maintainedLogin, error) {
 		if renewalPending != nil {
@@ -663,17 +681,29 @@ func run() (runErr error) {
 		}
 		renewed, err := appleservices.BeginLogin(appleservices.Credentials{AppleID: appleID, Password: password}, store, options...)
 		if err == nil {
-			prepareRenewal(renewed)
+			err = prepareRenewal(renewed)
 		}
 		return renewed, err
 	}
+	restrictAccount := func(terminal string, err error) control.Result {
+		renewalRecovery.stop()
+		refresh.Stop()
+		reconnect.blocked = true
+		renewalPending = nil
+		status.State = terminal
+		status.Authenticated, status.VerificationRequired = false, false
+		if panel != nil {
+			panel.SetReady(false)
+			panel.SetStoreSessionReady(false)
+			panel.SetPending(nil)
+		}
+		writeRuntimeDiagnostic(os.Stderr, time.Now(), "Renewal state="+terminal+" error="+renewalDiagnostic(err))
+		if saveErr := status.save(*dir); saveErr != nil {
+			fmt.Fprintln(os.Stderr, saveErr)
+		}
+		return restrictionResult(terminal)
+	}
 	renew := func() control.Result {
-		if status.State == "account_disabled" {
-			return control.Result{Stage: "account-disabled", Message: "该 Apple 账户已被停用，后台已暂停自动续期，请前往 iforgot.apple.com 处理"}
-		}
-		if status.State == "account_locked" {
-			return control.Result{Stage: "account-locked", Message: "该 Apple 账户已被锁定，后台已暂停自动续期，请前往 iforgot.apple.com 解锁"}
-		}
 		if status.VerificationRequired {
 			return control.Result{Stage: "verification-required", Message: "需要完成账号验证或重新连接，后台不会自动重复申请验证码"}
 		}
@@ -681,31 +711,18 @@ func run() (runErr error) {
 		renewed, devices, err := renewWithReconnect(beginRenewal, func() (maintainedLogin, error) {
 			candidate, loginErr := appleservices.BeginLogin(appleservices.Credentials{AppleID: appleID, Password: password}, store, options...)
 			if loginErr == nil {
-				prepareRenewal(candidate)
+				loginErr = prepareRenewal(candidate)
 			}
 			return candidate, loginErr
 		}, accountID, registration, renewalPending != nil || !*resumeSession && !passwordRemembered && !reconnect.blocked, password, &reconnect)
+		if err != nil && reconnect.fallbackReason != "" {
+			writeRuntimeDiagnostic(os.Stderr, time.Now(), "Renewal password fallback triggered by "+reconnect.fallbackReason)
+		}
 		deviceExpired := errors.Is(err, errDeviceSessionExpired)
 		if err != nil && !deviceExpired {
 			previousState := status.State
 			if terminal := accountTerminalState(err); terminal != "" {
-				renewalRecovery.stop()
-				refresh.Stop()
-				reconnect.blocked = true
-				status.State = terminal
-				status.Authenticated = false
-				status.VerificationRequired = true
-				if panel != nil {
-					panel.SetReady(false)
-				}
-				if previousState != status.State {
-					writeRuntimeDiagnostic(os.Stderr, time.Now(), fmt.Sprintf("Renewal state=%s error=%s", status.State, renewalDiagnostic(err)))
-				}
-				status.save(*dir)
-				if terminal == "account_locked" {
-					return control.Result{Stage: "account-locked", Message: "该 Apple 账户已因安全原因被锁定，后台已停止自动续期，请前往 iforgot.apple.com 解锁"}
-				}
-				return control.Result{Stage: "account-disabled", Message: "该 Apple 账户已被 Apple 停用，后台已停止自动续期，请前往 iforgot.apple.com 申请恢复"}
+				return restrictAccount(terminal, err)
 			}
 			status.State = "refresh_failed"
 			renewalRecovery.afterFailure(err, reconnect.retryAt)
@@ -1637,6 +1654,9 @@ func run() (runErr error) {
 			}
 			status.LocalVerification = localVerificationNotAttempted
 			if err := active.BeginAccountValidation(); err != nil {
+				if terminal := accountTerminalState(err); terminal != "" {
+					return restrictAccount(terminal, err)
+				}
 				status.State, status.VerificationRequired = "refresh_failed", true
 				_ = status.save(*dir)
 				return control.Result{Stage: "reconnect-required", Message: "当前是免密恢复会话；设备管理身份需要一次带密码重连，请重新连接此账号"}
@@ -1649,6 +1669,9 @@ func run() (runErr error) {
 				return control.Result{OK: true, Message: "验证码已发送到受信任设备"}
 			}
 			client, err := active.Client()
+			if terminal := accountTerminalState(err); terminal != "" {
+				return restrictAccount(terminal, err)
+			}
 			if err != nil || client == nil || client.ADSID != accountID {
 				status.State, status.VerificationRequired = "refresh_failed", true
 				_ = status.save(*dir)
@@ -1667,9 +1690,15 @@ func run() (runErr error) {
 				return control.Result{Message: "当前没有待完成的账户验证"}
 			}
 			if err := active.SubmitCode(appleservices.TrustedDevice, commandCode); err != nil {
+				if terminal := accountTerminalState(err); terminal != "" {
+					return restrictAccount(terminal, err)
+				}
 				return control.Result{Message: "验证码无效或已过期，请重新输入"}
 			}
 			client, err := active.Client()
+			if terminal := accountTerminalState(err); terminal != "" {
+				return restrictAccount(terminal, err)
+			}
 			if err != nil || client == nil || client.ADSID != accountID {
 				return control.Result{Message: "验证码已通过，但登录会话未建立"}
 			}
@@ -1819,7 +1848,9 @@ func run() (runErr error) {
 	if !*listenOnly {
 		autoAppPassword <- struct{}{}
 	}
-	for {
+	// Leave the loop before accepting another push, command or queued job.
+	// Deferred cleanup closes APS and persists the restriction on shutdown.
+	for !accountstate.Restricted(status.State) {
 		select {
 		case <-autoAppPassword:
 			performAction(ctx, "app-password-auto", "", "", "", "", nil, "")
@@ -1910,8 +1941,10 @@ func run() (runErr error) {
 				continue
 			}
 			if renewalPending != nil && renewalPending.NeedsTwoFactor() && status.VerificationRequired {
-				result, completed := pendingVerificationAction(renewalPending, renewalFactor, command.Action.Action, command.Code, &renewalLastSent, time.Now())
-				if completed {
+				result, completed, restriction := pendingVerificationAction(renewalPending, renewalFactor, command.Action.Action, command.Code, &renewalLastSent, time.Now())
+				if restriction != nil {
+					result = restrictAccount(accountTerminalState(restriction), restriction)
+				} else if completed {
 					status.VerificationRequired = false
 					reconnect.blocked = false
 					result = renew()
@@ -2075,6 +2108,7 @@ func run() (runErr error) {
 			}
 		}
 	}
+	return nil
 }
 
 func lastNonEmptyLine(value string) string {

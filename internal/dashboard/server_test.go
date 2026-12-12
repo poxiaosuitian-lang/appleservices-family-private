@@ -261,12 +261,12 @@ func TestLastProcessErrorMapsDeactivatedAndLockedAccountsWithoutExposingLog(t *t
 	}{
 		{
 			line:      "trusted-device: gsa: init rejected (ec=-20755) — server said: This Apple Account is not active.",
-			wantSub:   "已被 Apple 风控停用",
+			wantSub:   "非活跃",
 			forbidden: []string{"-20755", "not active", "trusted-device"},
 		},
 		{
 			line:      "trusted-device: gsa: init rejected (ec=-20970)",
-			wantSub:   "已被 Apple 风控停用",
+			wantSub:   "账户已停用",
 			forbidden: []string{"-20970", "trusted-device"},
 		},
 		{
@@ -343,15 +343,18 @@ func TestFamilyRemovalTargetRequiresExactNonOrganizerAccount(t *testing.T) {
 	}
 }
 
-func TestFamilyRemovalFailureMessageSurfacesAppleDeactivatedFreeze(t *testing.T) {
+func TestFamilyRemovalFailureMessageReportsRestrictionWithoutInferringCause(t *testing.T) {
 	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "runtime.json"), []byte(`{"state":"failed"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(dir, "daemon.err.log"), []byte("gsa: ec=-20755 This Apple Account is not active\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	target := &Account{ID: "07-account", Dir: dir}
 	msg := familyRemovalFailureMessage("family member removal returned HTTP 422 response-keys=status,status-message status=1,status-message=This action cannot be completed at this time.", target)
-	if !strings.Contains(msg, "已被 Apple 风控停用") {
-		t.Fatalf("unexpected deactivated freeze message: %q", msg)
+	if !strings.Contains(msg, "非活跃") || strings.Contains(msg, "冻结") {
+		t.Fatalf("unexpected restriction message: %q", msg)
 	}
 }
 

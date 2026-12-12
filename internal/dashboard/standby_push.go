@@ -16,6 +16,7 @@ import (
 	appleservices "github.com/Laky-64/appleservices"
 	"github.com/Laky-64/appleservices/aps"
 	"github.com/Laky-64/appleservices/gsa"
+	"github.com/Laky-64/appleservices/internal/accountstate"
 	"github.com/Laky-64/appleservices/internal/control"
 	"github.com/Laky-64/appleservices/nativeadi"
 )
@@ -151,7 +152,8 @@ func (s *Server) standbyEligible(account *Account) (standbyIdentity, bool) {
 	account.mu.Lock()
 	launching := account.launching
 	account.mu.Unlock()
-	if launching || s.readStatusFrom(account.Dir).Running {
+	status := s.readStatusFrom(account.Dir)
+	if launching || status.Running || accountstate.Restricted(status.State) {
 		return standbyIdentity{}, false
 	}
 	id, err := loadStandbyIdentity(account)
@@ -421,6 +423,9 @@ func (s *Server) standbyPending(account *Account) *control.Pending {
 func (s *Server) standbyPushAction(parent context.Context, account *Account, action control.Action) control.Result {
 	if account == nil {
 		return control.Result{Message: "账号不存在"}
+	}
+	if s.accountBlockedFromAutoResume(account) {
+		return control.Result{Message: "账户受限，已暂停处理登录请求"}
 	}
 	if action.RequestID == "" {
 		return control.Result{Message: "请重新查看当前登录请求"}

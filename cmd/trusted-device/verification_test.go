@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Laky-64/appleservices"
+	"github.com/Laky-64/appleservices/gsa"
 )
 
 type verificationLogin struct {
@@ -87,7 +88,7 @@ func TestLocalVerificationHonorsSelectedFactorAndReportsActualAttempt(t *testing
 			}
 			if test.method == "sms" || test.method == "sms-existing" {
 				lastSent := time.Now()
-				result, completed := pendingVerificationAction(login, initialVerificationFactor(test.method), "submit-sms", "123456", &lastSent, time.Now())
+				result, completed, _ := pendingVerificationAction(login, initialVerificationFactor(test.method), "submit-sms", "123456", &lastSent, time.Now())
 				if !result.OK || !completed || len(login.submits) != 1 || login.submits[0] != appleservices.SMS {
 					t.Fatal("manual SMS submission changed verification factor")
 				}
@@ -104,22 +105,22 @@ func TestPendingVerificationCannotGenerateMoreLocalCodesAndKeepsManualSubmission
 	}
 	lastSent := time.Now().Add(-2 * time.Minute)
 	for i := 0; i < 3; i++ {
-		result, completed := pendingVerificationAction(login, appleservices.TrustedDevice, "code", "", &lastSent, time.Now())
+		result, completed, _ := pendingVerificationAction(login, appleservices.TrustedDevice, "code", "", &lastSent, time.Now())
 		if result.OK || completed || result.Code != "" || result.CodeKind != "" {
 			t.Fatal("pending login exposed a reusable local-code generation path")
 		}
 	}
-	result, completed := pendingVerificationAction(login, appleservices.TrustedDevice, "resend-sms", "", &lastSent, time.Now())
+	result, completed, _ := pendingVerificationAction(login, appleservices.TrustedDevice, "resend-sms", "", &lastSent, time.Now())
 	if result.OK || completed || len(login.requests) != 0 || len(login.submits) != 0 || login.localCalls != 1 {
 		t.Fatal("device-code challenge was retried or described as an SMS resend")
 	}
 	login.submitErr = errors.New("expired manual code")
-	result, completed = pendingVerificationAction(login, appleservices.TrustedDevice, "submit-sms", "123456", &lastSent, time.Now())
+	result, completed, _ = pendingVerificationAction(login, appleservices.TrustedDevice, "submit-sms", "123456", &lastSent, time.Now())
 	if result.OK || completed {
 		t.Fatal("rejected manual verification completed login")
 	}
 	login.submitErr = nil
-	result, completed = pendingVerificationAction(login, appleservices.TrustedDevice, "submit-sms", "654321", &lastSent, time.Now())
+	result, completed, _ = pendingVerificationAction(login, appleservices.TrustedDevice, "submit-sms", "654321", &lastSent, time.Now())
 	if !result.OK || !completed || len(login.submits) != 2 || login.submits[1] != appleservices.TrustedDevice {
 		t.Fatal("failed automatic verification blocked manual completion")
 	}
@@ -129,12 +130,22 @@ func TestSMSResendStillRequiresOneMinuteInterval(t *testing.T) {
 	login := &verificationLogin{}
 	now := time.Now()
 	lastSent := now.Add(-30 * time.Second)
-	result, _ := pendingVerificationAction(login, appleservices.SMS, "resend-sms", "", &lastSent, now)
+	result, _, _ := pendingVerificationAction(login, appleservices.SMS, "resend-sms", "", &lastSent, now)
 	if result.OK || len(login.requests) != 0 {
 		t.Fatal("SMS resend ignored rate limit")
 	}
-	result, _ = pendingVerificationAction(login, appleservices.SMS, "resend-sms", "", &lastSent, now.Add(time.Minute))
+	result, _, _ = pendingVerificationAction(login, appleservices.SMS, "resend-sms", "", &lastSent, now.Add(time.Minute))
 	if !result.OK || len(login.requests) != 1 || login.requests[0] != appleservices.SMS {
 		t.Fatal("explicit SMS resend did not retain SMS factor")
+	}
+}
+
+func TestPendingVerificationStopsOnAccountRestriction(t *testing.T) {
+	rejection := &gsa.AuthenticationError{Code: -20755, ServerMessage: "private"}
+	login := &verificationLogin{submitErr: rejection}
+	now := time.Now()
+	result, done, err := pendingVerificationAction(login, appleservices.TrustedDevice, "submit-sms", "", &now, now)
+	if done || result.OK || result.Stage != "account-inactive" || !errors.Is(err, rejection) {
+		t.Fatal("restricted account treated as an invalid manual code")
 	}
 }
