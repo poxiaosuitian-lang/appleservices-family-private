@@ -118,7 +118,7 @@ func renewSessionMode(begin func() (maintainedLogin, error), accountID string, r
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			if _, err := reader.StorageInfo(ctx); err != nil {
-				return nil, nil, err
+				return nil, nil, quotaCheckError(deviceErr, err)
 			}
 		} else if deviceErr != nil {
 			return nil, nil, deviceErr

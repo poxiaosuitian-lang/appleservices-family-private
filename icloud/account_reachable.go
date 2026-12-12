@@ -149,10 +149,16 @@ func (c *AppleAccountClient) ensurePortalSession(ctx context.Context) error {
 	if c.apiBase == "" || c.apiKey == "" {
 		return ErrAccountManagementAuthenticationRequired
 	}
-	if _, _, err := c.portalRequest(ctx, http.MethodGet, "/account/manage", nil, true); err != nil {
+	_, status, err := c.portalRequest(ctx, http.MethodGet, "/account/manage", nil, true)
+	if status == http.StatusUnauthorized || status == 419 {
 		return ErrAccountManagementAuthenticationRequired
 	}
-	return nil
+	if err != nil {
+		// A connectivity failure or access denial must not trigger a new
+		// password login. Never expose the URL or the response body.
+		return errors.New("Apple Account session check failed")
+	}
+	return ctx.Err()
 }
 
 // Resume verifies that a saved account-management session is still accepted.

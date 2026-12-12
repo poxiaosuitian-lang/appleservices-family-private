@@ -56,6 +56,19 @@ func TestResolveStorageEndpointFindsNestedQuotaConfig(t *testing.T) {
 	}
 }
 
+func TestQuotaConfigurationCombinesPartialSettings(t *testing.T) {
+	data := map[string]any{
+		"com.apple.Dataclass.Quota": map[string]any{"storagePlanURL": "https://buy.icloud.com/offers"},
+		"account-settings": map[string]any{"config": map[string]any{"com.apple.Dataclass.Quota": map[string]any{
+			"storageInfoURL": "https://p02-quota.icloud.com/usage",
+		}}},
+	}
+	got, err := ResolveStorageEndpoint(data, "storageInfoURL", "owner@example.test", "fixture", "")
+	if err != nil || got != "https://p02-quota.icloud.com/usage" || !HasStoragePlanEndpoint(data) || !HasStorageInfoEndpoint(data) {
+		t.Fatal("partial service map obscured the account quota URL")
+	}
+}
+
 func TestResolveStorageEndpointDefaultQuotaService(t *testing.T) {
 	got, err := ResolveStorageEndpoint(map[string]any{}, "storageInfoURL", "a@example.com", "123", "tok")
 	if err != nil || got != "https://p01-quota.icloud.com/quotaservice/external/ios/123/storageUsageInfo" {

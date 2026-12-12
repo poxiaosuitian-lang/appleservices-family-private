@@ -10,10 +10,10 @@ import (
 )
 
 type fakePrimaryMail struct {
-	exists, authenticated, allow          bool
-	termsRequired, pendingTermsAvailable  bool
+	exists, authenticated, allow            bool
+	termsRequired, pendingTermsAvailable    bool
 	creates, auths, pendingRepairs, repairs int
-	fail                                  bool
+	fail                                    bool
 }
 
 func (f *fakePrimaryMail) Check(context.Context) (*icloud.PrimaryMailInfo, error) {
@@ -105,6 +105,20 @@ func TestPrimaryMailCheckOnlyDoesNotOptExistingAccountIntoAutoCreate(t *testing.
 	}
 	if _, err := mailsetup.Load(dir, "other@example.test"); err == nil {
 		t.Fatal("cross-account state accepted")
+	}
+}
+
+type missingMailRepair struct{ fakePrimaryMail }
+
+func (*missingMailRepair) AcceptPendingTerms(context.Context) error {
+	return icloud.ErrHMEWebRepairSessionUnavailable
+}
+
+func TestMailRepairDoesNotReplayFreshLogin(t *testing.T) {
+	client := &missingMailRepair{fakePrimaryMail{termsRequired: true}}
+	result := primaryMailAction(context.Background(), t.TempDir(), "owner@example.test", "fixture", nil, false, client)
+	if result.OK || client.auths != 1 || client.repairs != 0 || client.creates != 0 {
+		t.Fatal("missing repair session triggered a second password login")
 	}
 }
 

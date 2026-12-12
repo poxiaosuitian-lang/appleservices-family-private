@@ -213,36 +213,40 @@ func (l *Login) StorageInfo(ctx context.Context) (*StorageInfo, error) {
 	if err != nil {
 		return nil, errors.New("appleservices: storage anisette generation failed")
 	}
+	return l.readStorageInfo(ctx, headers, icloud.FetchAccountSettings, icloud.FetchStorageInfo)
+}
+
+// A quota lookup must not exchange a login credential or replace account
+// identity. Account settings can supply missing URLs using the current session.
+func (l *Login) readStorageInfo(ctx context.Context, headers map[string]string,
+	settings func(context.Context, string, string, string, map[string]string) (map[string]any, error),
+	quota func(context.Context, map[string]any, string, string, string, string, map[string]string) (*StorageInfo, error),
+) (*StorageInfo, error) {
 	c := l.client
-	// A successful delegate login can return a mobileme token before its
-	// quota configuration is populated. Refresh the delegate once in that
-	// case so a stale service-data snapshot does not permanently block quota
-	// reads.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !icloud.HasStorageInfoEndpoint(c.serviceData) {
-		var settings map[string]any
-		if fetchedSettings, settingsErr := icloud.FetchAccountSettings(ctx, c.DSID, c.ADSID, c.MMEAuthToken, headers); settingsErr == nil {
-			settings = fetchedSettings
-		}
-		pet, petErr := icloud.PETFromSPD(l.result.SessionPayload)
-		if petErr == nil && l.fetchDelegate != nil {
-			if refreshed, refreshErr := l.fetchDelegate(headers, l.creds.AppleID, l.adsid, pet); refreshErr == nil {
-				if refreshed.DSID != "" {
-					c.DSID = refreshed.DSID
-				}
-				if refreshed.MMEAuthToken != "" {
-					c.MMEAuthToken = refreshed.MMEAuthToken
-				}
-				c.CloudKitToken, c.serviceData = refreshed.CloudKitToken, refreshed.ServiceData
+		data, err := settings(ctx, c.DSID, c.ADSID, c.MMEAuthToken, headers)
+		if err != nil {
+			// Legacy accounts can lack the settings resource. Do not fan out
+			// after a refusal, rate limit, server failure or disconnected read.
+			var failure *icloud.StorageError
+			if !errors.As(err, &failure) || failure.Stage != "settings" ||
+				(failure.HTTPStatus != 401 && failure.HTTPStatus != 404 && failure.HTTPStatus != 405) {
+				return nil, err
 			}
-		}
-		if settings != nil {
+		} else if data != nil {
 			if c.serviceData == nil {
 				c.serviceData = map[string]any{}
 			}
-			c.serviceData["account-settings"] = settings
+			c.serviceData["account-settings"] = data
 		}
 	}
-	return icloud.FetchStorageInfo(ctx, c.serviceData, l.creds.AppleID, c.DSID, c.ADSID, c.MMEAuthToken, headers)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return quota(ctx, c.serviceData, l.creds.AppleID, c.DSID, c.ADSID, c.MMEAuthToken, headers)
 }
 
 // StoragePlanInfo returns Apple's read-only storage offer response. It does
@@ -255,20 +259,8 @@ func (l *Login) StoragePlanInfo(ctx context.Context) (*icloud.StoragePlanInfo, e
 	if err != nil {
 		return nil, errors.New("appleservices: storage plan anisette generation failed")
 	}
-	if !icloud.HasStoragePlanEndpoint(l.client.serviceData) {
-		pet, petErr := icloud.PETFromSPD(l.result.SessionPayload)
-		if petErr == nil && l.fetchDelegate != nil {
-			if refreshed, refreshErr := l.fetchDelegate(headers, l.creds.AppleID, l.adsid, pet); refreshErr == nil {
-				if refreshed.DSID != "" {
-					l.client.DSID = refreshed.DSID
-				}
-				if refreshed.MMEAuthToken != "" {
-					l.client.MMEAuthToken = refreshed.MMEAuthToken
-				}
-				l.client.CloudKitToken, l.client.serviceData = refreshed.CloudKitToken, refreshed.ServiceData
-			}
-		}
-	}
+	// Missing plan metadata uses the existing storefront fallback below.
+	// Looking up offers must not replace the active iCloud session.
 	if icloud.HasQuotaUpdateEndpoint(l.client.serviceData) {
 		info, err := icloud.FetchQuotaUpdatePlanInfo(ctx, l.client.serviceData, l.creds.AppleID, l.client.DSID, l.client.ADSID, l.client.MMEAuthToken, l.client.StorageBuyToken, headers)
 		if err == nil {
@@ -300,8 +292,7 @@ func (l *Login) StoragePlanInfo(ctx context.Context) (*icloud.StoragePlanInfo, e
 // purchase-side session exists. A non-nil result means the purchase must not
 // continue (an already paid plan).
 func (l *Login) prepareStoragePurchase(ctx context.Context, target PurchaseTarget) (*icloud.StoragePlanInfo, map[string]string, *PurchaseResult, error) {
-	// Quota lookup may refresh the delegate token. Do this before reading
-	// offers, whose private source URL includes that token.
+	// Check for an existing paid plan before reading offers.
 	quota, err := l.StorageInfo(ctx)
 	if err != nil {
 		return nil, nil, nil, &icloud.StorageError{Stage: "purchase-current-quota"}

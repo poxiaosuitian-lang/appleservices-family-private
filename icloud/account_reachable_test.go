@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -11,6 +12,20 @@ import (
 	"path/filepath"
 	"testing"
 )
+
+func TestPortalResumeDoesNotConvertServiceErrorsToAuthentication(t *testing.T) {
+	for _, status := range []int{200, 401, 403, 419, 429, 503} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(status)
+		}))
+		client := &AppleAccountClient{apiBase: server.URL, apiKey: "fixture", http: server.Client()}
+		err := client.Resume(context.Background())
+		server.Close()
+		if (err == nil) != (status == 200) || errors.Is(err, ErrAccountManagementAuthenticationRequired) != (status == 401 || status == 419) {
+			t.Fatalf("unexpected account session classification for HTTP %d", status)
+		}
+	}
+}
 
 func TestAccountAuthCapturesOAuthGrantCode(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

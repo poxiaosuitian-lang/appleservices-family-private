@@ -13,6 +13,16 @@ import (
 	"github.com/Laky-64/appleservices/internal/control"
 )
 
+func TestStartupQuotaIsReusedForEligibility(t *testing.T) {
+	source := &quotaCheckedLogin{}
+	for _, paid := range []uint64{0, 50 << 30} {
+		eligible, err := automaticAppPasswordEligible(context.Background(), t.TempDir(), source, &icloud.StorageInfo{PaidBytes: paid})
+		if err != nil || eligible != (paid > 0) || source.quotaCalls != 0 {
+			t.Fatal("repeated a completed startup quota query")
+		}
+	}
+}
+
 func TestAutomaticAppPasswordEligibility(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -51,7 +61,7 @@ func TestAutomaticAppPasswordEligibility(t *testing.T) {
 			if tc.readErr {
 				source.err = errors.New("quota unavailable")
 			}
-			got, err := automaticAppPasswordEligible(context.Background(), dir, source)
+			got, err := automaticAppPasswordEligible(context.Background(), dir, source, nil)
 			if got != tc.want || (tc.want && err != nil) {
 				t.Fatalf("eligible=%v err=%v", got, err)
 			}

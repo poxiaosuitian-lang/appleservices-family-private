@@ -15,9 +15,12 @@ import (
 
 const appPasswordLabel = "icloud-hme"
 
-func automaticAppPasswordEligible(ctx context.Context, dir string, source any) (bool, error) {
+func automaticAppPasswordEligible(ctx context.Context, dir string, source any, startupQuota *icloud.StorageInfo) (bool, error) {
 	if requireHMEFamilyMember(dir, time.Now().UTC()) == nil {
 		return true, nil
+	}
+	if startupQuota != nil {
+		return startupQuota.PaidBytes > 0, nil
 	}
 	reader, ok := source.(interface {
 		StorageInfo(context.Context) (*icloud.StorageInfo, error)
@@ -100,13 +103,17 @@ func appPasswordAction(ctx context.Context, dir, appleID, password, manual strin
 	if err != nil {
 		return finish("failed", "无法初始化 Apple 账户管理会话，尚未生成密码")
 	}
-	if client.Resume(ctx) != nil {
+	resumeErr := client.Resume(ctx)
+	if resumeErr != nil {
+		if !errors.Is(resumeErr, icloud.ErrAccountManagementAuthenticationRequired) || ctx.Err() != nil {
+			return finish("failed", "账户管理会话暂时无法核验，未重新登录")
+		}
 		if password == "" || client.Authenticate(ctx, password, code) != nil {
 			return finish("verification_required", "Apple 账户管理需要验证；可重新连接后配置，或填入官网生成的应用专用密码")
 		}
 	}
 	entries, err := client.ListAppSpecificPasswords(ctx)
-	if errors.Is(err, icloud.ErrAccountManagementAuthenticationRequired) && password != "" {
+	if resumeErr == nil && ctx.Err() == nil && errors.Is(err, icloud.ErrAccountManagementAuthenticationRequired) && password != "" {
 		if client.Authenticate(ctx, password, code) == nil {
 			entries, err = client.ListAppSpecificPasswords(ctx)
 		}
@@ -196,7 +203,11 @@ func rotateAppPassword(ctx context.Context, dir, appleID, password string, vault
 	if err != nil {
 		return finish("failed", appPasswordLabel, "无法初始化 Apple 账户管理会话，未重新生成应用专用密码")
 	}
-	if client.Resume(ctx) != nil {
+	resumeErr := client.Resume(ctx)
+	if resumeErr != nil {
+		if !errors.Is(resumeErr, icloud.ErrAccountManagementAuthenticationRequired) || ctx.Err() != nil {
+			return finish("failed", appPasswordLabel, "账户管理会话暂时无法核验，未重新登录")
+		}
 		if client.Authenticate(ctx, password, code) != nil {
 			if diag, ok := client.(interface{ AuthenticationFailure() (string, int) }); ok {
 				stage, status := diag.AuthenticationFailure()
@@ -206,7 +217,7 @@ func rotateAppPassword(ctx context.Context, dir, appleID, password string, vault
 		}
 	}
 	entries, err := client.ListAppSpecificPasswords(ctx)
-	if errors.Is(err, icloud.ErrAccountManagementAuthenticationRequired) {
+	if resumeErr == nil && ctx.Err() == nil && errors.Is(err, icloud.ErrAccountManagementAuthenticationRequired) {
 		if client.Authenticate(ctx, password, code) != nil {
 			if diag, ok := client.(interface{ AuthenticationFailure() (string, int) }); ok {
 				stage, status := diag.AuthenticationFailure()

@@ -507,6 +507,10 @@ func run() (runErr error) {
 		return err
 	}
 	var active maintainedLogin = login
+	var startupQuota *appleservices.StorageInfo
+	if checked != nil {
+		startupQuota = checked.quota
+	}
 	accountID := client.ADSID
 	circles := newCircleManager(accountID, client.DSID)
 	if ctx.Err() != nil {
@@ -968,8 +972,10 @@ func run() (runErr error) {
 			}
 			var automaticEligibility func(context.Context) (bool, error)
 			if action == "app-password-auto" {
+				quota := startupQuota
+				startupQuota = nil
 				automaticEligibility = func(checkCtx context.Context) (bool, error) {
-					return automaticAppPasswordEligible(checkCtx, *dir, active)
+					return automaticAppPasswordEligible(checkCtx, *dir, active, quota)
 				}
 			}
 			return appPasswordAction(actionCtx, *dir, appleID, password, manual, store, automaticEligibility, func() (appPasswordPortal, error) {
@@ -1103,6 +1109,10 @@ func run() (runErr error) {
 				}
 				accountManagementClient.SetSecurityQuestionsProvider(securityAnswers)
 				if clientErr = accountManagementClient.Resume(queryCtx); clientErr != nil {
+					if !errors.Is(clientErr, icloud.ErrAccountManagementAuthenticationRequired) || queryCtx.Err() != nil {
+						accountManagementClient = nil
+						return control.Result{Message: "账户管理会话暂时无法核验，未重新登录", Stage: "hme-reachable-session"}
+					}
 					if password == "" {
 						accountManagementClient = nil
 						return control.Result{Message: "没有可复用的 Apple 账户管理会话；请带密码重新连接当前子号一次", Stage: "reconnect-required"}

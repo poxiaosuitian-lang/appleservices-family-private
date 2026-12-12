@@ -41,7 +41,8 @@ func primaryMailAction(ctx context.Context, dir, appleID, password string, code 
 	ctx, cancel := context.WithTimeout(ctx, 110*time.Second)
 	defer cancel()
 	info, err := client.Check(ctx)
-	if errors.Is(err, icloud.ErrPrimaryMailAuthentication) {
+	loginAttempted := errors.Is(err, icloud.ErrPrimaryMailAuthentication) && ctx.Err() == nil
+	if loginAttempted {
 		err = client.Authenticate(ctx, password, code)
 		if err == nil {
 			info, err = client.Check(ctx)
@@ -50,7 +51,7 @@ func primaryMailAction(ctx context.Context, dir, appleID, password string, code 
 	if errors.Is(err, icloud.ErrHMEWebRepairRequired) {
 		if repair, ok := client.(primaryMailboxTermsRepair); ok {
 			err = repair.AcceptPendingTerms(ctx)
-			if errors.Is(err, icloud.ErrHMEWebRepairSessionUnavailable) {
+			if !loginAttempted && ctx.Err() == nil && errors.Is(err, icloud.ErrHMEWebRepairSessionUnavailable) {
 				err = repair.AuthenticateAndAcceptTerms(ctx, password, code)
 			}
 			if err == nil {

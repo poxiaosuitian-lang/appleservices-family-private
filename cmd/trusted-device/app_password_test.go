@@ -64,6 +64,41 @@ func (p *fakeAppPortal) CreateAppSpecificPassword(context.Context, string, strin
 	return &icloud.AppSpecificPassword{ID: "1", Label: appPasswordLabel, Password: strings.ReplaceAll(testAppSecret, "-", "")}, nil
 }
 
+type interruptedAppPortal struct {
+	fakeAppPortal
+	resumeFailure error
+	logins        int
+}
+
+func (p *interruptedAppPortal) Resume(context.Context) error { return p.resumeFailure }
+func (p *interruptedAppPortal) Authenticate(context.Context, string, func(context.Context) (string, error)) error {
+	p.logins++
+	return nil
+}
+func (p *interruptedAppPortal) ListAppSpecificPasswords(context.Context) ([]icloud.AppSpecificPassword, error) {
+	return nil, icloud.ErrAccountManagementAuthenticationRequired
+}
+
+func TestAppPasswordDoesNotReplayOnFailedChecks(t *testing.T) {
+	for _, rotate := range []bool{false, true} {
+		for _, tc := range []struct {
+			err  error
+			want int
+		}{{context.DeadlineExceeded, 0}, {icloud.ErrAccountManagementAuthenticationRequired, 1}} {
+			p := &interruptedAppPortal{resumeFailure: tc.err}
+			portal := func() (appPasswordPortal, error) { return p, nil }
+			if rotate {
+				rotateAppPassword(context.Background(), t.TempDir(), "owner@example.test", "fixture", &fakeAppVault{}, portal, nil)
+			} else {
+				appPasswordAction(context.Background(), t.TempDir(), "owner@example.test", "fixture", "", &fakeAppVault{}, nil, portal, nil)
+			}
+			if p.logins != tc.want || p.creates != 0 {
+				t.Fatal("account session check triggered duplicate authentication or creation")
+			}
+		}
+	}
+}
+
 func TestAppPasswordCreatesOnceAndNeverExposesSecret(t *testing.T) {
 	dir := t.TempDir()
 	vault := &fakeAppVault{}

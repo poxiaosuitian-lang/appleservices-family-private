@@ -31,6 +31,19 @@ type startupLogin interface {
 type startupCheck struct {
 	devices   []appleservices.AccountDevice
 	deviceErr error
+	quota     *appleservices.StorageInfo
+}
+
+// A 401 from the generic quota URL alone does not establish that the
+// account session expired. Retain an independent device rejection, if any.
+func quotaCheckError(deviceErr, quotaErr error) error {
+	var storage *icloud.StorageError
+	var device *gsa.DeviceRequestError
+	if errors.As(quotaErr, &storage) && storage.Stage == "quota-default" && storage.HTTPStatus == 401 &&
+		errors.As(deviceErr, &device) && deviceAuthenticationExpired(deviceErr) {
+		return errors.Join(deviceErr, quotaErr)
+	}
+	return quotaErr
 }
 
 func resumeWithReconnect[T startupLogin](ctx context.Context, resume, fresh func() (T, error), password string, gate *reconnectGate) (login T, check *startupCheck, err error) {
@@ -46,11 +59,18 @@ func resumeWithReconnect[T startupLogin](ctx context.Context, resume, fresh func
 			}
 		}
 		if err == nil {
-			_, err = login.StorageInfo(ctx)
+			check.quota, err = login.StorageInfo(ctx)
+			err = quotaCheckError(check.deviceErr, err)
 		}
 	}
 	reconnectErr := err
 	if reconnectErr == nil && deviceAuthenticationExpired(check.deviceErr) {
+		if !errors.Is(check.deviceErr, appleservices.ErrDeviceIdentityRefreshRequired) {
+			// Confirm a lone device refusal on the next regular check while
+			// keeping the independently verified iCloud session available.
+			gate.deviceRefused = true
+			return login, check, nil
+		}
 		reconnectErr = errDeviceSessionExpired
 	}
 	if !gate.allow(reconnectErr, password) {
@@ -90,7 +110,11 @@ const (
 func renewWithReconnect(begin, fresh func() (maintainedLogin, error), accountID string, registration appleservices.DeviceRegistration, mode renewalMode, password string, gate *reconnectGate) (maintainedLogin, []appleservices.AccountDevice, error) {
 	gate.fallbackReason = ""
 	login, devices, err := renewSessionMode(begin, accountID, registration, mode == adoptVerifiedLogin)
-	if mode == renewNormally && gate.allow(err, password) {
+	// A single device-list 401 can coexist with a working iCloud session.
+	// A push check can record it, but only regular renewal can act on it.
+	previousRefusal := gate.deviceRefused
+	gate.deviceRefused = errors.Is(err, errDeviceSessionExpired)
+	if mode == renewNormally && (!gate.deviceRefused || previousRefusal) && gate.allow(err, password) {
 		gate.fallbackReason = renewalDiagnostic(err)
 		gate.recovering = true
 		candidate, loginErr := fresh()
@@ -243,16 +267,25 @@ func sessionAuthenticationRejected(err error) bool {
 	var device *gsa.DeviceRequestError
 	var storage *icloud.StorageError
 	var delegate *icloud.DelegateError
-	return errors.Is(err, appleservices.ErrDeviceIdentityRefreshRequired) ||
-		errors.As(err, &device) && !device.Transport && device.HTTPStatus == 401 ||
-		errors.As(err, &storage) && storage.HTTPStatus == 401 && storage.Stage != "transport" && storage.Stage != "settings-transport" ||
-		errors.As(err, &delegate) && !delegate.Transport && delegate.HTTPStatus == 401
+	switch {
+	case errors.Is(err, appleservices.ErrDeviceIdentityRefreshRequired):
+		return true
+	case errors.As(err, &device):
+		return !device.Transport && device.HTTPStatus == 401
+	case errors.As(err, &storage):
+		return storage.HTTPStatus == 401 && storage.Stage != "transport" &&
+			storage.Stage != "settings-transport" && storage.Stage != "quota-default"
+	case errors.As(err, &delegate):
+		return !delegate.Transport && delegate.HTTPStatus == 401
+	}
+	return false
 }
 
 type reconnectGate struct {
 	fallbackReason string
 	blocked        bool
 	recovering     bool
+	deviceRefused  bool
 }
 
 // Ambiguous login results leave the gate closed. Only a successful full
@@ -299,6 +332,9 @@ func renewalDiagnostic(err error) string {
 		}
 		return fmt.Sprintf("devices http=%d code=%d", device.HTTPStatus, device.Code)
 	case errors.As(err, &storage):
+		if storage.Stage == "quota-default" {
+			return fmt.Sprintf("storage default_quota http=%d", storage.HTTPStatus)
+		}
 		return fmt.Sprintf("storage http=%d", storage.HTTPStatus)
 	case errors.As(err, &delegate):
 		return fmt.Sprintf("delegate http=%d", delegate.HTTPStatus)
