@@ -51,7 +51,6 @@ func TestITunesOnboardingActionOnboardsWhenMissing(t *testing.T) {
 	defer func() { resolveUSOnboardingAddress = orig }()
 
 	dirA := t.TempDir()
-	_ = itunesstatus.Queue(dirA, "owner@example.test")
 	fakeA := &fakeUSStoreOnboarder{ready: false}
 
 	checkRes := itunesOnboardingAction(context.Background(), dirA, "owner@example.test", "", true, fakeA, nil)
@@ -64,7 +63,7 @@ func TestITunesOnboardingActionOnboardsWhenMissing(t *testing.T) {
 		t.Fatalf("unexpected onboard result A: %+v addr=%+v", resA, fakeA.lastAddr)
 	}
 	st, err := itunesstatus.Load(dirA, "owner@example.test")
-	if err != nil || !st.Onboarded || st.AutoOnboard || st.Phase != "ready" {
+	if err != nil || !st.Onboarded || st.Phase != "ready" {
 		t.Fatalf("unexpected final persisted state: %+v err=%v", st, err)
 	}
 

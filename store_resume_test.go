@@ -58,7 +58,7 @@ func TestRejectedStoreCheckpointSurvivesRestartWithoutTokenReuse(t *testing.T) {
 	store := &commerceCheckpointStore{memoryStore: memoryStore{device: device}, data: rejectedCommerceCheckpoint(t, device)}
 	l := &Login{store: store, creds: Credentials{AppleID: "owner@example.test"}, client: &Client{DSID: "1234"}}
 	ready, err := l.RestoreStorePurchaseSession(context.Background())
-	if err != nil || ready || l.StorePurchaseSessionReady() || !l.storeCommerce.NeedsReauthentication() ||
+	if err != nil || ready || l.StorePurchaseSessionReady() || !l.StorePurchaseSessionNeedsReauthentication() ||
 		!l.storeCommerce.CanReuseFrameworkState(l.creds.AppleID, l.client.DSID) {
 		t.Fatal("rejected persisted session was reported ready")
 	}
@@ -72,6 +72,17 @@ func TestRejectedStoreCheckpointSurvivesRestartWithoutTokenReuse(t *testing.T) {
 	}
 	if err := l.saveStorePurchaseSession(); err != nil || store.storeSaves != 2 {
 		t.Fatal("rejected state could not be checkpointed")
+	}
+}
+
+func TestAbsentOrUnreadableStoreSessionDoesNotRequestLogin(t *testing.T) {
+	for _, data := range [][]byte{nil, []byte("invalid")} {
+		store := &commerceCheckpointStore{memoryStore: memoryStore{device: syntheticAccountDevice(1, "C02TEST00001")}, data: data}
+		login := &Login{store: store, creds: Credentials{AppleID: "owner@example.test"}, client: &Client{DSID: "1234"}}
+		ready, err := login.RestoreStorePurchaseSession(context.Background())
+		if err != nil || ready || login.StorePurchaseSessionNeedsReauthentication() || store.loads != 1 {
+			t.Fatal("absent or unreadable checkpoint triggered Store authentication")
+		}
 	}
 }
 
@@ -111,7 +122,7 @@ func TestAccountStoreHardwareIsolationAcrossAccounts(t *testing.T) {
 	// Account B must reject a checkpoint minted with Account A's MAC/GUID
 	// (including legacy shared host-NIC checkpoints) rather than reusing it.
 	ready, err := loginB.RestoreStorePurchaseSession(context.Background())
-	if err != nil || ready || loginB.storeCommerce != nil {
+	if err != nil || ready || loginB.storeCommerce != nil || loginB.StorePurchaseSessionNeedsReauthentication() {
 		t.Fatal("account restored a checkpoint bound to a different device MAC/GUID")
 	}
 

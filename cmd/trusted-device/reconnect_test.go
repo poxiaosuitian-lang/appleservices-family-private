@@ -21,8 +21,13 @@ func TestReconnectOnlyAfterExplicitAppleAuthenticationRejection(t *testing.T) {
 	}{
 		{nil, false}, {errors.New("network timed out"), false}, {errors.New("different account"), false},
 		{&gsa.DeviceRequestError{HTTPStatus: 401}, true},
+		{&gsa.DeviceRequestError{HTTPStatus: 401, Transport: true}, false},
+		{&gsa.DeviceRequestError{HTTPStatus: 401, Code: -20755}, false},
+		{&gsa.AuthenticationError{HTTPStatus: 401}, false},
+		{&icloud.DelegateError{HTTPStatus: 403}, false},
+		{&gsa.DeviceRequestError{HTTPStatus: 403}, false},
 		{appleservices.ErrDeviceIdentityRefreshRequired, true},
-		{fmt.Errorf("wrapped: %w", &icloud.StorageError{HTTPStatus: 403}), true},
+		{fmt.Errorf("wrapped: %w", &icloud.StorageError{HTTPStatus: 403}), false},
 		{&icloud.DelegateError{HTTPStatus: 401}, true},
 		{errDeviceSessionExpired, true},
 		{&icloud.StorageError{HTTPStatus: 429}, false}, {&gsa.DeviceRequestError{HTTPStatus: 503}, false},
@@ -52,17 +57,17 @@ func TestNetworkFailureDuringPasswordFallbackDoesNotRequireOTP(t *testing.T) {
 		}
 		return &fakeMaintainedLogin{account: "owner"}, nil
 	}
-	_, _, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, false, "fixture", &gate)
+	_, _, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, renewNormally, "fixture", &gate)
 	if !transientLoginFailure(err) || gate.blocked {
 		t.Fatal("network failure became an authentication block")
 	}
-	login, _, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, false, "fixture", &gate)
+	login, _, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, renewNormally, "fixture", &gate)
 	if err != nil || login == nil || gate.blocked || calls != 2 {
 		t.Fatal("network restoration did not recover session")
 	}
 }
 
-func TestInterruptedHandshakeHasBoundedAutomaticRecovery(t *testing.T) {
+func TestUnknownHandshakeFailureDoesNotReplayPassword(t *testing.T) {
 	var gate reconnectGate
 	var retry renewalRetry
 	defer retry.stop()
@@ -70,23 +75,13 @@ func TestInterruptedHandshakeHasBoundedAutomaticRecovery(t *testing.T) {
 	attempts := 0
 	fresh := func() (maintainedLogin, error) {
 		attempts++
-		return nil, errors.Join(errors.New("incomplete handshake"), nil)
+		return nil, errors.New("incomplete handshake")
 	}
-	renew := func() {
-		_, _, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, false, "fixture", &gate)
-		retry.afterFailure(err, gate.retryAt)
-	}
-	for n := 1; n <= 3; n++ {
-		renew()
-		if attempts != n || (retry.channel() != nil) != (n < 3) {
-			t.Fatalf("attempt %d: calls=%d, scheduled=%t", n, attempts, retry.channel() != nil)
-		}
-		renew()
-		if attempts != n {
-			t.Fatal("ordinary renewal bypassed the cooldown")
-		}
-		if n < 3 {
-			gate.retryAt = time.Now().Add(-time.Second)
+	for range 3 {
+		_, _, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, renewNormally, "fixture", &gate)
+		retry.afterFailure(err)
+		if attempts != 1 || !gate.blocked || retry.channel() != nil || retry.onPushRestored() {
+			t.Fatal("ambiguous response triggered another login")
 		}
 	}
 }
@@ -96,26 +91,23 @@ func TestRejectedPasswordRemainsBlocked(t *testing.T) {
 	denied := &gsa.AuthenticationError{Code: -20101, ServerMessage: "private"}
 	begin := func() (maintainedLogin, error) { return nil, &icloud.StorageError{HTTPStatus: 401} }
 	fresh := func() (maintainedLogin, error) { return nil, errors.Join(denied, nil) }
-	_, _, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, false, "fixture", &gate)
-	if !gate.blocked || !gate.retryAt.IsZero() || renewalDiagnostic(err) != "gsa http=0 code=-20101" {
+	_, _, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, renewNormally, "fixture", &gate)
+	if !gate.blocked || renewalDiagnostic(err) != "gsa http=0 code=-20101" {
 		t.Fatal("explicit authentication rejection must stop retries and log only numeric codes")
 	}
 }
 
-func TestDueHandshakeRetryRestoresSession(t *testing.T) {
+func TestReadbackFailureNeverReplaysPasswordOrRegistration(t *testing.T) {
 	var gate reconnectGate
+	session := &fakeMaintainedLogin{account: "owner", listErr: io.EOF}
 	begin := func() (maintainedLogin, error) { return nil, &icloud.StorageError{HTTPStatus: 401} }
-	interrupted := func() (maintainedLogin, error) { return nil, errors.New("incomplete handshake") }
-	renewWithReconnect(begin, interrupted, "owner", appleservices.DeviceRegistration{}, false, "fixture", &gate)
-	if gate.retryAt.IsZero() {
-		t.Fatal("no automatic retry scheduled")
-	}
-	gate.retryAt = time.Now()
-	session := &fakeMaintainedLogin{account: "owner"}
-	fresh := func() (maintainedLogin, error) { return session, nil }
-	got, _, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, false, "fixture", &gate)
-	if err != nil || got != session || session.saved != 1 || gate != (reconnectGate{}) {
-		t.Fatal("automatic retry did not restore and checkpoint the account")
+	calls := 0
+	fresh := func() (maintainedLogin, error) { calls++; return session, nil }
+	for _, mode := range []renewalMode{renewNormally, checkSessionOnly, renewNormally} {
+		_, _, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, mode, "fixture", &gate)
+		if err == nil || !gate.blocked || calls != 1 || session.registered != 1 || session.saved != 0 {
+			t.Fatal("readback failure replayed authentication or registration")
+		}
 	}
 }
 
@@ -125,7 +117,7 @@ func TestPendingRenewalResumesVerifiedCandidateWithoutAnotherPasswordLogin(t *te
 	freshCalls := 0
 	fresh := func() (maintainedLogin, error) { freshCalls++; return candidate, nil }
 	begin := func() (maintainedLogin, error) { return nil, &icloud.StorageError{HTTPStatus: 401} }
-	_, _, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, false, "fixture", &gate)
+	_, _, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, renewNormally, "fixture", &gate)
 	if !errors.Is(err, errVerificationRequired) || !gate.blocked || candidate.saved != 0 {
 		t.Fatal("challenge not retained as unverified")
 	}
@@ -133,7 +125,7 @@ func TestPendingRenewalResumesVerifiedCandidateWithoutAnotherPasswordLogin(t *te
 	// same-account identity, registration and a successful readback.
 	candidate.challenge = false
 	resume := func() (maintainedLogin, error) { return candidate, nil }
-	got, _, err := renewWithReconnect(resume, fresh, "owner", appleservices.DeviceRegistration{}, true, "fixture", &gate)
+	got, _, err := renewWithReconnect(resume, fresh, "owner", appleservices.DeviceRegistration{}, adoptVerifiedLogin, "fixture", &gate)
 	if err != nil || got != candidate || gate.blocked || freshCalls != 1 || candidate.saved != 1 || candidate.registered != 1 {
 		t.Fatal("verified candidate was not adopted without restarting login")
 	}
@@ -164,15 +156,115 @@ func TestRenewalRetryIsInactiveUntilFailureAndStopsAfterRecovery(t *testing.T) {
 	if retry.channel() != nil {
 		t.Fatal("healthy session has a retry timer")
 	}
-	for _, want := range []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute, 5 * time.Minute, 5 * time.Minute} {
-		retry.schedule()
+	for _, want := range []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute} {
+		retry.afterFailure(io.EOF)
 		if retry.delay != want || retry.channel() == nil {
 			t.Fatal("incorrect retry backoff")
 		}
 	}
+	retry.afterFailure(io.EOF)
+	if retry.channel() != nil {
+		t.Fatal("long outage kept polling after three retries")
+	}
 	retry.stop()
-	if retry.channel() != nil || retry.delay != 0 {
+	if retry.channel() != nil || retry.delay != 0 || retry.onPushRestored() {
 		t.Fatal("recovery retained timer")
+	}
+}
+
+func TestPushRecoveryOnlyExpeditesInterruptedTransportOnce(t *testing.T) {
+	for _, failure := range []error{
+		&gsa.DeviceRequestError{HTTPStatus: 403}, &icloud.StorageError{HTTPStatus: 429},
+		&icloud.DelegateError{HTTPStatus: 503}, &gsa.AuthenticationError{Code: -20755},
+		errVerificationRequired, errors.New("invalid response"),
+	} {
+		var retry renewalRetry
+		retry.afterFailure(failure)
+		if retry.onPushRestored() {
+			t.Fatalf("push bypassed a rejection or service failure: %T", failure)
+		}
+		retry.stop()
+	}
+	var retry renewalRetry
+	defer retry.stop()
+	retry.afterFailure(io.EOF)
+	if !retry.onPushRestored() || retry.channel() != nil {
+		t.Fatal("push recovery did not replace the pending timer")
+	}
+	retry.afterFailure(io.EOF)
+	if retry.onPushRestored() || retry.channel() == nil {
+		t.Fatal("flapping push connection repeatedly expedited the same failure")
+	}
+}
+
+func TestOutageThenPushThenSessionRejection(t *testing.T) {
+	for _, deviceOnly := range []bool{false, true} {
+		var gate reconnectGate
+		var retry renewalRetry
+		session := &quotaCheckedLogin{fakeMaintainedLogin: fakeMaintainedLogin{account: "owner", listErr: &gsa.DeviceRequestError{Transport: true}}}
+		passwords, reads := 0, 0
+		begin := func() (maintainedLogin, error) { reads++; return session, nil }
+		fresh := func() (maintainedLogin, error) { passwords++; return nil, &gsa.AuthenticationError{Code: -20755} }
+		run := func(mode renewalMode) error {
+			_, _, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, mode, "fixture", &gate)
+			retry.afterFailure(err)
+			return err
+		}
+		// Two maintenance intervals without a working network, then push comes back.
+		for range 2 {
+			retry.stop()
+			run(renewNormally)
+			for range 3 {
+				if retry.channel() == nil {
+					t.Fatal("interrupted check was not retried")
+				}
+				run(checkSessionOnly)
+			}
+			if retry.channel() != nil || passwords != 0 {
+				t.Fatal("outage caused unbounded polling or a password login")
+			}
+		}
+		if !retry.onPushRestored() {
+			t.Fatal("missed recovery after a long outage")
+		}
+		session.listErr = &gsa.DeviceRequestError{HTTPStatus: 401}
+		if !deviceOnly {
+			session.quotaErr = &icloud.StorageError{HTTPStatus: 401}
+		}
+		err := run(checkSessionOnly)
+		if err == nil || errors.Is(err, errDeviceSessionExpired) != deviceOnly || reads != 9 || passwords != 0 || session.registered != 0 || retry.onPushRestored() || retry.channel() != nil {
+			t.Fatal("push recovery initiated a login, scheduled a replay or lost the session state")
+		}
+		err = run(renewNormally)
+		if accountTerminalState(err) != "account_inactive" || passwords != 1 || !gate.blocked || retry.channel() != nil {
+			t.Fatal("regular renewal failed to stop on an explicit account restriction")
+		}
+		run(renewNormally)
+		if passwords != 1 || !gate.blocked {
+			t.Fatal("partial iCloud access cleared a rejection")
+		}
+		retry.stop()
+	}
+}
+
+func TestRestrictedDeviceResponseStopsBeforePasswordOrStorage(t *testing.T) {
+	session := &quotaCheckedLogin{fakeMaintainedLogin: fakeMaintainedLogin{account: "owner", listErr: &gsa.DeviceRequestError{HTTPStatus: 401, Code: -20755}}}
+	begin := func() (maintainedLogin, error) { return session, nil }
+	fresh := func() (maintainedLogin, error) { t.Fatal("replayed restricted account"); return nil, nil }
+	_, _, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, renewNormally, "fixture", &reconnectGate{})
+	if accountTerminalState(err) != "account_inactive" || session.saved != 0 || session.quotaCalls != 0 {
+		t.Fatal("device restriction was treated as an expired session")
+	}
+}
+
+func TestStartupReusesSavedSessionChecks(t *testing.T) {
+	session := &quotaCheckedLogin{fakeMaintainedLogin: fakeMaintainedLogin{account: "owner"}}
+	got, check, err := resumeWithReconnect(context.Background(),
+		func() (*quotaCheckedLogin, error) { return session, nil },
+		func() (*quotaCheckedLogin, error) { t.Fatal("replayed login"); return nil, nil },
+		"fixture", &reconnectGate{})
+	if err != nil || got != session || check == nil || len(check.devices) != 1 || check.deviceErr != nil || session.listCalls != 1 || session.quotaCalls != 1 || session.registered != 0 {
+		t.Fatal("saved login did not retain the verified device list")
 	}
 }
 
@@ -193,7 +285,7 @@ func TestExpiredSessionReconnectsOnceAndAdoptsOnlyVerifiedAccount(t *testing.T) 
 				return &fakeMaintainedLogin{account: "owner", listErr: &gsa.DeviceRequestError{HTTPStatus: 401}}, nil
 			}
 			fresh := func() (maintainedLogin, error) { calls++; return &test.fresh, nil }
-			got, _, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, false, "synthetic", &gate)
+			got, _, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, renewNormally, "synthetic", &gate)
 			if (err == nil) != test.success || calls != 1 {
 				t.Fatal("expired-session fallback did not run exactly once")
 			}
@@ -204,7 +296,7 @@ func TestExpiredSessionReconnectsOnceAndAdoptsOnlyVerifiedAccount(t *testing.T) 
 				if got != nil || test.fresh.saved != 0 || !gate.blocked {
 					t.Fatal("unsafe reconnect was adopted")
 				}
-				renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, false, "synthetic", &gate)
+				renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, renewNormally, "synthetic", &gate)
 				if calls != 1 {
 					t.Fatal("rejected credentials or 2FA were retried automatically")
 				}
@@ -251,7 +343,7 @@ func TestDeviceExpirationAutomaticallyVerifiesBeforeAdoptingRenewal(t *testing.T
 				return candidate, nil
 			}
 			gate := reconnectGate{}
-			got, devices, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, false, "fixture", &gate)
+			got, devices, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, renewNormally, "fixture", &gate)
 			if passwordLogins != 1 || generated != 1 {
 				t.Fatal("expired device identity did not trigger automatic verification")
 			}
@@ -259,7 +351,7 @@ func TestDeviceExpirationAutomaticallyVerifiesBeforeAdoptingRenewal(t *testing.T
 				if !errors.Is(err, errVerificationRequired) || got != nil || candidate.saved != 0 {
 					t.Fatal("rejected verification was adopted")
 				}
-				renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, false, "fixture", &gate)
+				renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, renewNormally, "fixture", &gate)
 				if passwordLogins != 1 || generated != 1 {
 					t.Fatal("rejected verification was automatically replayed")
 				}
@@ -286,7 +378,7 @@ func TestStartupResumeAutomaticallyReauthenticatesExpiredDeviceSession(t *testin
 			}}
 			freshCalls, localCodes := 0, 0
 			var gate reconnectGate
-			got, stillResumed, err := resumeWithReconnect(ctx,
+			got, check, err := resumeWithReconnect(ctx,
 				func() (*quotaCheckedLogin, error) { return resumed, nil },
 				func() (*quotaCheckedLogin, error) {
 					freshCalls++
@@ -295,8 +387,8 @@ func TestStartupResumeAutomaticallyReauthenticatesExpiredDeviceSession(t *testin
 					return freshCandidate, nil
 				},
 				"saved-secret", &gate)
-			if err != nil || stillResumed || got != freshCandidate || freshCalls != 1 || localCodes != 1 {
-				t.Fatalf("startup resume did not auto-relogin expired device session (%v): err=%v stillResumed=%t freshCalls=%d", deviceErr, err, stillResumed, freshCalls)
+			if err != nil || check != nil || got != freshCandidate || freshCalls != 1 || localCodes != 1 {
+				t.Fatalf("startup resume did not auto-relogin expired device session (%v): err=%v stillResumed=%t freshCalls=%d", deviceErr, err, check != nil, freshCalls)
 			}
 		}
 	})
@@ -307,12 +399,12 @@ func TestStartupResumeAutomaticallyReauthenticatesExpiredDeviceSession(t *testin
 		}}
 		freshCalls := 0
 		var gate reconnectGate
-		got, stillResumed, err := resumeWithReconnect(ctx,
+		got, check, err := resumeWithReconnect(ctx,
 			func() (*quotaCheckedLogin, error) { return resumed, nil },
 			func() (*quotaCheckedLogin, error) { freshCalls++; return nil, nil },
 			"", &gate)
-		if err != nil || !stillResumed || got != resumed || freshCalls != 0 {
-			t.Fatalf("passwordless startup lost valid iCloud session: err=%v stillResumed=%t freshCalls=%d", err, stillResumed, freshCalls)
+		if err != nil || check == nil || !deviceAuthenticationExpired(check.deviceErr) || got != resumed || freshCalls != 0 {
+			t.Fatalf("passwordless startup lost valid iCloud session: err=%v stillResumed=%t freshCalls=%d", err, check != nil, freshCalls)
 		}
 	})
 
@@ -324,12 +416,12 @@ func TestStartupResumeAutomaticallyReauthenticatesExpiredDeviceSession(t *testin
 			account: "owner", challenge: true,
 		}}
 		var gate reconnectGate
-		got, stillResumed, err := resumeWithReconnect(ctx,
+		got, check, err := resumeWithReconnect(ctx,
 			func() (*quotaCheckedLogin, error) { return resumed, nil },
 			func() (*quotaCheckedLogin, error) { return challenged, nil },
 			"saved-secret", &gate)
-		if err != nil || !stillResumed || got != resumed || !gate.blocked {
-			t.Fatalf("unverified startup fallback broke valid iCloud session or left gate open: err=%v stillResumed=%t blocked=%t", err, stillResumed, gate.blocked)
+		if err != nil || check == nil || got != resumed || !gate.blocked {
+			t.Fatalf("unverified startup fallback broke valid iCloud session or left gate open: err=%v stillResumed=%t blocked=%t", err, check != nil, gate.blocked)
 		}
 	})
 
@@ -338,14 +430,14 @@ func TestStartupResumeAutomaticallyReauthenticatesExpiredDeviceSession(t *testin
 			account: "owner", listErr: &gsa.DeviceRequestError{HTTPStatus: 401},
 		}}
 		var gate reconnectGate
-		got, stillResumed, err := resumeWithReconnect(ctx,
+		got, check, err := resumeWithReconnect(ctx,
 			func() (*quotaCheckedLogin, error) { return resumed, nil },
 			func() (*quotaCheckedLogin, error) {
 				return nil, &gsa.AuthenticationError{HTTPStatus: 503}
 			},
 			"saved-secret", &gate)
-		if err != nil || !stillResumed || got != resumed || gate.blocked {
-			t.Fatalf("transient startup fallback broke valid iCloud session or blocked retry: err=%v stillResumed=%t blocked=%t", err, stillResumed, gate.blocked)
+		if err != nil || check == nil || got != resumed || gate.blocked {
+			t.Fatalf("transient startup fallback broke valid iCloud session or blocked retry: err=%v stillResumed=%t blocked=%t", err, check != nil, gate.blocked)
 		}
 	})
 }
@@ -380,7 +472,7 @@ func TestRestrictionOverridesValidStorageDuringResume(t *testing.T) {
 			func() (*quotaCheckedLogin, error) { return saved, nil },
 			func() (*quotaCheckedLogin, error) { return nil, fmt.Errorf("authentication: %w", rejection) },
 			"fixture", &gate)
-		if got != nil || resumed || !errors.Is(err, rejection) || !gate.blocked || !gate.retryAt.IsZero() {
+		if got != nil || resumed != nil || !errors.Is(err, rejection) || !gate.blocked {
 			t.Fatal("a restricted account was resumed or scheduled for retry")
 		}
 	}
@@ -393,13 +485,13 @@ func TestInterruptedRenewalThenInactiveAccount(t *testing.T) {
 	fresh := func() (maintainedLogin, error) { calls++; return nil, rejected }
 	failure := &gsa.DeviceRequestError{Transport: true}
 	begin := func() (maintainedLogin, error) { return nil, failure }
-	_, _, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, false, "fixture", &gate)
+	_, _, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, renewNormally, "fixture", &gate)
 	if !transientLoginFailure(err) || calls != 0 || gate.fallbackReason != "" {
 		t.Fatal("interrupted transport triggered password authentication")
 	}
 	failure = &gsa.DeviceRequestError{HTTPStatus: 401}
-	_, _, err = renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, false, "fixture", &gate)
-	if accountTerminalState(err) != "account_inactive" || calls != 1 || gate.fallbackReason != "devices http=401 code=0" || !gate.blocked || !gate.retryAt.IsZero() {
+	_, _, err = renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, renewNormally, "fixture", &gate)
+	if accountTerminalState(err) != "account_inactive" || calls != 1 || gate.fallbackReason != "devices http=401 code=0" || !gate.blocked {
 		t.Fatal("lost the explicit authentication failure or its trigger")
 	}
 	if gate.allow(failure, "fixture") || (&reconnectGate{}).allow(errors.Join(failure, rejected), "fixture") {

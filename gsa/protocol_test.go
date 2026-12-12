@@ -13,9 +13,9 @@ import (
 
 type headerProvider map[string]string
 
-func TestDroppedRequestTemporaryClassification(t *testing.T) {
+func TestInvalidResponseTemporaryClassification(t *testing.T) {
 	for _, status := range []int{0, 200, 403, 404, 429, 500, 503} {
-		err := &droppedRequestError{status: status}
+		err := &invalidResponseError{status: status}
 		if err.Temporary() != (status == 0 || status/100 == 5) {
 			t.Fatalf("incorrect temporary classification for %d", status)
 		}
@@ -115,25 +115,33 @@ func TestGrandSlamStopsOnUnknownProtocol(t *testing.T) {
 	}
 }
 
-func TestGrandSlamErrorsIdentifyStage(t *testing.T) {
-	// A rate limit or unavailable service must not spin in the login dialog.
-	for _, status := range []int{429, 503} {
-		if !retryableGSAStatus(status) {
-			t.Fatalf("status %d is not treated as a dropped request", status)
-		}
+func TestGrandSlamNeverReplaysAuthenticationPOST(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+	}{
+		{200, ""}, {200, "<html>unavailable</html>"}, {200, "<plist><dict/></plist>"},
+		{204, ""}, {307, ""}, {308, ""}, {403, ""}, {404, ""}, {429, ""},
+		{500, ""}, {502, ""}, {503, ""}, {504, ""},
+	} {
 		c := NewClient(headerProvider{})
 		requests := 0
 		c.transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
 			requests++
-			return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("test error"))}, nil
+			if requests > 1 {
+				t.Fatalf("status %d replayed a login request", tc.status)
+			}
+			return &http.Response{StatusCode: tc.status, Header: http.Header{"Location": {"https://redirect.example.test/"}}, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
 		})
-		if _, err := c.doRequest(map[string]any{"o": "init"}); err == nil {
-			t.Fatal("exhausted retries were reported as success")
-		}
-		if requests != 1 {
-			t.Fatalf("status %d triggered %d attempts", status, requests)
+		_, err := c.doRequest(map[string]any{"o": "complete"})
+		var invalid *invalidResponseError
+		if !errors.As(err, &invalid) || invalid.HTTPStatusCode() != tc.status || requests != 1 {
+			t.Fatalf("status %d: requests=%d error=%T", tc.status, requests, err)
 		}
 	}
+}
+
+func TestGrandSlamErrorsIdentifyStage(t *testing.T) {
 	for _, status := range []int{400, 401, 405} {
 		c := NewClient(headerProvider{})
 		c.transport = roundTripFunc(func(*http.Request) (*http.Response, error) {

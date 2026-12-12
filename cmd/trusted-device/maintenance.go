@@ -23,7 +23,7 @@ var errDeviceSessionExpired = errors.New("device management needs verification; 
 func deviceAuthenticationExpired(err error) bool {
 	var request *gsa.DeviceRequestError
 	return errors.Is(err, appleservices.ErrDeviceIdentityRefreshRequired) ||
-		errors.As(err, &request) && request.HTTPStatus == 401
+		errors.As(err, &request) && !request.Transport && request.HTTPStatus == 401 && accountTerminalState(err) == ""
 }
 
 func deviceListFailure(err error) control.Result {

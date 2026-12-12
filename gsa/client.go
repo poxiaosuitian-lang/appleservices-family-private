@@ -99,29 +99,6 @@ func caseInsensitiveLookup(headers map[string]string, name string) string {
 	return ""
 }
 
-// gsaRequestAttempts bounds how often one GrandSlam call is resent. The edge in
-// front of gsa.apple.com drops a request it cannot route and answers with an
-// empty 200, a bare 204/403/404, or a 5xx — none of which carries an
-// application answer. Only a plist with a Response dict proves the request
-// arrived, so anything else is resent rather than reported as a rejection.
-const gsaRequestAttempts = 40
-
-// gsaRetryDelay paces those resends. The edge's behaviour changes on the scale
-// of minutes, so the attempts stay close together while the login is still
-// worth completing.
-const gsaRetryDelay = 400 * time.Millisecond
-
-// retryableGSAStatus reports whether a status means the request never reached
-// the application. The package's http helper shadows net/http, so the codes are
-// written out.
-func retryableGSAStatus(status int) bool {
-	switch status {
-	case 204, 403, 404, 429:
-		return true
-	}
-	return status/100 == 5
-}
-
 func (c *Client) doRequest(request map[string]any) (map[string]any, error) {
 	body := map[string]any{
 		"Header":  map[string]any{"Version": "1.0.1"},
@@ -166,48 +143,30 @@ func (c *Client) doRequest(request map[string]any) (map[string]any, error) {
 		}
 	}
 
-	var lastErr error
-	for attempt := 1; attempt <= gsaRequestAttempts; attempt++ {
-		resp, err := c.gsaRoundTrip(request, buf.Bytes(), headers)
-		if err == nil {
-			return resp, nil
-		}
-		var dropped *droppedRequestError
-		if !errors.As(err, &dropped) || attempt == gsaRequestAttempts {
-			return nil, err
-		}
-		// Leave a rate limit or unavailable service for a later login. Sending
-		// the same request every 400 ms prolongs the wait in the panel.
-		if dropped.status == 429 || dropped.status == 503 {
-			return nil, err
-		}
-		lastErr = err
-		time.Sleep(gsaRetryDelay)
-	}
-	return nil, lastErr
+	// Authentication POSTs can be processed even when the response is lost
+	// or malformed. Never replay the body, including across redirects.
+	return c.gsaRoundTrip(request, buf.Bytes(), headers)
 }
 
-// droppedRequestError marks a response that proves the request never reached
-// the application, so the caller may resend it unchanged.
-type droppedRequestError struct {
+// An unusable response says nothing about whether the POST was processed.
+type invalidResponseError struct {
 	status int
 	reason string
 }
 
-func (e *droppedRequestError) Error() string {
-	return "gsa: request did not reach the application (" + e.reason + ")"
+func (e *invalidResponseError) Error() string {
+	return "gsa: no usable response (" + e.reason + ")"
 }
 
 // Temporary preserves transport classification without exposing response data.
 // Rate limits and access refusals require separate handling, not reconnect loops.
-func (e *droppedRequestError) Temporary() bool     { return e.status == 0 || e.status/100 == 5 }
-func (e *droppedRequestError) HTTPStatusCode() int { return e.status }
+func (e *invalidResponseError) Temporary() bool     { return e.status == 0 || e.status/100 == 5 }
+func (e *invalidResponseError) HTTPStatusCode() int { return e.status }
 
-// gsaRoundTrip performs one GrandSlam call. It reports a droppedRequestError
-// when the edge answered without forwarding the request.
 func (c *Client) gsaRoundTrip(request map[string]any, body []byte, headers map[string]string) (map[string]any, error) {
 	result, err := http.ExecuteRequest(gsaBaseURL+"/grandslam/GsService2",
 		http.Method("POST"),
+		http.HandleRedirect(func(*nethttp.Request, []*nethttp.Request) error { return nethttp.ErrUseLastResponse }),
 		http.Body(body),
 		http.Headers(headers),
 		http.Transport(c.transport),
@@ -216,8 +175,8 @@ func (c *Client) gsaRoundTrip(request map[string]any, body []byte, headers map[s
 	)
 	op, _ := request["o"].(string)
 	if result != nil && result.StatusCode != 200 {
-		if retryableGSAStatus(result.StatusCode) {
-			return nil, &droppedRequestError{status: result.StatusCode, reason: fmt.Sprintf("HTTP %d", result.StatusCode)}
+		if status := result.StatusCode; status < 400 || status == 403 || status == 404 || status == 429 || status >= 500 {
+			return nil, &invalidResponseError{status: result.StatusCode, reason: fmt.Sprintf("HTTP %d", result.StatusCode)}
 		}
 		return nil, &AuthenticationError{Operation: op, HTTPStatus: result.StatusCode}
 	}
@@ -225,21 +184,20 @@ func (c *Client) gsaRoundTrip(request map[string]any, body []byte, headers map[s
 		return nil, fmt.Errorf("gsa: request failed: %w", err)
 	}
 	if result == nil {
-		return nil, &droppedRequestError{status: 0, reason: "no response"}
+		return nil, &invalidResponseError{status: 0, reason: "no response"}
 	}
 	if len(bytes.TrimSpace(result.Body)) == 0 {
-		return nil, &droppedRequestError{status: 200, reason: "empty 200"}
+		return nil, &invalidResponseError{status: 200, reason: "empty 200"}
 	}
 	c.responseHeaders = cloneHeaderValues(result.Headers)
 
 	var decoded map[string]any
 	if _, err := plist.Unmarshal(result.Body, &decoded); err != nil {
-		// A 200 that does not decode is an edge error page, not an answer.
-		return nil, &droppedRequestError{status: 200, reason: "undecodable 200"}
+		return nil, &invalidResponseError{status: 200, reason: "undecodable 200"}
 	}
 	respMap, ok := decoded["Response"].(map[string]any)
 	if !ok {
-		return nil, errors.New("gsa: response missing Response dict")
+		return nil, &invalidResponseError{status: 200, reason: "missing Response dict"}
 	}
 	return respMap, nil
 }

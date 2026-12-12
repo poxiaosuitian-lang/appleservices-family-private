@@ -157,7 +157,16 @@ func (s *Server) activationRoot() string {
 }
 
 func isActivationUnauthorized(output []byte) bool {
-	return strings.Contains(string(output), `"HTTP":401`)
+	for _, line := range strings.Split(string(output), "\n") {
+		var result struct {
+			HTTP          int
+			Authenticated bool `json:"gsa-authenticated"`
+		}
+		if json.Unmarshal([]byte(line), &result) == nil && result.Authenticated && result.HTTP == 401 {
+			return true
+		}
+	}
+	return false
 }
 
 func isActivationTermsUpdateRequired(output []byte) bool {
@@ -165,7 +174,11 @@ func isActivationTermsUpdateRequired(output []byte) bool {
 }
 
 func isActivationDelegateUnauthorized(output []byte) bool {
-	return strings.Contains(string(output), "HTTP 401") || strings.Contains(string(output), "ErrorID=UNAUTHORIZED")
+	// A later quota query can fail with its own 401 after the delegate was
+	// accepted. Replaying the entire login would not validate that query.
+	text := string(output)
+	return !strings.Contains(text, "delegate accepted;") &&
+		strings.Contains(text, "icloud: /setup/signin/v2/login refused (HTTP 401)")
 }
 
 func isActivationDelegateTransportRetryable(output []byte) bool {
@@ -249,7 +262,17 @@ func replaceGSACheckpoint(source, destination, appleID string) error {
 	return os.Rename(cleanup, destination)
 }
 
-func (s *Server) activationPlan(ctx context.Context, account *Account, runDir, password string) (*control.ActivationInfo, string, bool, error) {
+// All steps of one activation, including a changed terms version, share at
+// most one password fallback. Consume it before starting the helper.
+type activationPassword string
+
+func (p *activationPassword) take() string {
+	value := string(*p)
+	*p = ""
+	return value
+}
+
+func (s *Server) activationPlan(ctx context.Context, account *Account, runDir string, fallback *activationPassword) (*control.ActivationInfo, string, bool, error) {
 	root := s.activationRoot()
 	helper := filepath.Join(filepath.Dir(s.config.Worker), "accountsetupcheck.exe")
 	resumePath := filepath.Join(account.Dir, "session.json")
@@ -257,8 +280,8 @@ func (s *Server) activationPlan(ctx context.Context, account *Account, runDir, p
 	output, err := s.runActivationCmd(ctx, root, account.Dir, account.AppleID, helper,
 		"-dir", account.Dir, "-resume", resumePath, "-dump", dump)
 	if err != nil {
-		if isActivationUnauthorized(output) {
-			if password != "" {
+		if isActivationUnauthorized(output) && ctx.Err() == nil {
+			if password := fallback.take(); password != "" {
 				refreshed := filepath.Join(runDir, "gsa-refreshed.json")
 				refreshDump := filepath.Join(runDir, "setup-refreshed.html")
 				refreshedOut, refreshErr := s.runActivationCmdWithPassword(ctx, root, account.Dir, account.AppleID, password, helper,
@@ -274,6 +297,7 @@ func (s *Server) activationPlan(ctx context.Context, account *Account, runDir, p
 				if isActivationUnauthorized(refreshedOut) && replaceGSACheckpoint(refreshed, resumePath, account.AppleID) == nil {
 					return nil, refreshed, false, nil
 				}
+				return nil, "", false, errors.New("未能重新验证 Apple 登录，已停止本次激活")
 			}
 			if info, statErr := os.Stat(resumePath); statErr == nil && time.Since(info.ModTime()) < 2*time.Minute {
 				return nil, resumePath, false, nil
@@ -424,7 +448,7 @@ func (s *Server) generateActivationNAC(ctx context.Context, root string, account
 	return validation, nil
 }
 
-func (s *Server) submitActivationDelegate(ctx context.Context, root string, account *Account, resumePath, validationPath, workDir string, termsAccepted bool, password string) (string, []byte, error) {
+func (s *Server) submitActivationDelegate(ctx context.Context, root string, account *Account, resumePath, validationPath, workDir string, termsAccepted bool, fallback *activationPassword) (string, []byte, error) {
 	if err := os.MkdirAll(workDir, 0700); err != nil {
 		return "", nil, err
 	}
@@ -444,7 +468,11 @@ func (s *Server) submitActivationDelegate(ctx context.Context, root string, acco
 		retryOutput, retryErr := s.runActivationCmd(ctx, root, account.Dir, account.AppleID, helper, buildArgs([]string{"-resume", resumePath}, "delegate-retry.plist", retryCheckpoint)...)
 		checkpoint, output, err = retryCheckpoint, retryOutput, retryErr
 	}
-	if !activationDelegateSucceeded(output, err) && isActivationDelegateUnauthorized(output) && password != "" {
+	if !activationDelegateSucceeded(output, err) && isActivationDelegateUnauthorized(output) && ctx.Err() == nil {
+		password := fallback.take()
+		if password == "" {
+			return checkpoint, output, err
+		}
 		refreshedGSA := filepath.Join(workDir, "gsa-delegate-refreshed.json")
 		refreshedCheckpoint := filepath.Join(workDir, "icloud-accepted-refreshed.json")
 		retryOutput, retryErr := s.runActivationCmdWithPassword(ctx, root, account.Dir, account.AppleID, password, helper,
@@ -465,7 +493,7 @@ func (s *Server) activationAction(parent context.Context, account *Account, acce
 	return s.runActivation(parent, account, accept, approvedTuple, false, password)
 }
 
-func (s *Server) runActivationAttempt(ctx context.Context, root, runDir, suffix string, account *Account, plan *control.ActivationInfo, resumePath string, termsRequired, accept, autoApprove bool, approvedTuple, password string) (string, []byte, error, *control.Result) {
+func (s *Server) runActivationAttempt(ctx context.Context, root, runDir, suffix string, account *Account, plan *control.ActivationInfo, resumePath string, termsRequired, accept, autoApprove bool, approvedTuple string, fallback *activationPassword) (string, []byte, error, *control.Result) {
 	if termsRequired {
 		if !accept {
 			res := control.Result{OK: true, Message: "Apple 要求接受当前 iCloud 与媒体服务条款", Stage: "activation-terms", Activation: plan}
@@ -488,7 +516,7 @@ func (s *Server) runActivationAttempt(ctx context.Context, root, runDir, suffix 
 		res := control.Result{Message: err.Error(), Stage: "activation-nac"}
 		return "", nil, nil, &res
 	}
-	checkpoint, output, delegateErr := s.submitActivationDelegate(ctx, root, account, resumePath, validation, filepath.Join(runDir, "delegate-"+suffix), termsRequired, password)
+	checkpoint, output, delegateErr := s.submitActivationDelegate(ctx, root, account, resumePath, validation, filepath.Join(runDir, "delegate-"+suffix), termsRequired, fallback)
 	return checkpoint, output, delegateErr, nil
 }
 
@@ -514,21 +542,22 @@ func (s *Server) runActivation(parent context.Context, account *Account, accept 
 	defer os.RemoveAll(runDir)
 	ctx, cancel := context.WithTimeout(parent, 3*time.Minute)
 	defer cancel()
-	plan, resumePath, termsRequired, err := s.activationPlan(ctx, account, runDir, password)
+	fallback := activationPassword(password)
+	plan, resumePath, termsRequired, err := s.activationPlan(ctx, account, runDir, &fallback)
 	if err != nil {
 		return control.Result{Message: err.Error(), Stage: "activation-plan"}
 	}
-	checkpoint, delegateOutput, delegateErr, early := s.runActivationAttempt(ctx, root, runDir, "1", account, plan, resumePath, termsRequired, accept, autoApprove, approvedTuple, password)
+	checkpoint, delegateOutput, delegateErr, early := s.runActivationAttempt(ctx, root, runDir, "1", account, plan, resumePath, termsRequired, accept, autoApprove, approvedTuple, &fallback)
 	if early != nil {
 		return *early
 	}
 	if !activationDelegateSucceeded(delegateOutput, delegateErr) && !termsRequired && isActivationTermsUpdateRequired(delegateOutput) {
 		termsRetryDir := filepath.Join(runDir, "terms-retry")
 		if err := os.MkdirAll(termsRetryDir, 0700); err == nil {
-			retryPlan, retryResumePath, retryTermsRequired, retryErr := s.activationPlan(ctx, account, termsRetryDir, password)
+			retryPlan, retryResumePath, retryTermsRequired, retryErr := s.activationPlan(ctx, account, termsRetryDir, &fallback)
 			if retryErr == nil && retryTermsRequired && retryPlan != nil {
 				plan, resumePath = retryPlan, retryResumePath
-				checkpoint, delegateOutput, delegateErr, early = s.runActivationAttempt(ctx, root, runDir, "2", account, plan, resumePath, true, accept, autoApprove, approvedTuple, password)
+				checkpoint, delegateOutput, delegateErr, early = s.runActivationAttempt(ctx, root, runDir, "2", account, plan, resumePath, true, accept, autoApprove, approvedTuple, &fallback)
 				if early != nil {
 					return *early
 				}

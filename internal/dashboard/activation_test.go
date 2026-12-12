@@ -110,6 +110,24 @@ func TestShouldAutoActivateICloudRequiresDelegateRefusalAndUnactivatedPET(t *tes
 	}
 }
 
+func TestActivationSharesOnePasswordFallback(t *testing.T) {
+	fallback := activationPassword("fixture")
+	if fallback.take() == "" || fallback.take() != "" {
+		t.Fatal("activation replayed its password fallback")
+	}
+	for _, output := range []string{
+		"delegate accepted; mme-token-present=true\nicloud: storage refused (HTTP 401) ErrorID=UNAUTHORIZED",
+		"icloud: /setup/signin/v2/login refused (HTTP 403) ErrorID=UNAUTHORIZED",
+		"unrelated HTTP 401",
+		`{"HTTP":401,"gsa-authenticated":false}`,
+		`{"HTTP":4010,"gsa-authenticated":true}`,
+	} {
+		if isActivationDelegateUnauthorized([]byte(output)) || isActivationUnauthorized([]byte(output)) {
+			t.Fatal("unrelated failure could trigger another password login")
+		}
+	}
+}
+
 func TestActivationUnauthorizedDetectionAndCheckpointReplace(t *testing.T) {
 	if !isActivationUnauthorized([]byte(`{"HTTP":401,"bytes":0,"gsa-authenticated":true}`)) {
 		t.Fatal("failed to detect HTTP 401 output")

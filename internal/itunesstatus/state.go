@@ -15,7 +15,6 @@ const statusFileName = "itunes-store-status.json"
 
 type State struct {
 	AppleID       string    `json:"apple_id"`
-	AutoOnboard   bool      `json:"auto_onboard,omitempty"`
 	Onboarded     bool      `json:"onboarded"`
 	Phase         string    `json:"phase"`
 	CountryRegion string    `json:"country_region,omitempty"`
@@ -39,21 +38,6 @@ func Load(dir, appleID string) (*State, error) {
 		return nil, errors.New("iTunes Store 状态无效")
 	}
 	return &s, nil
-}
-
-func Queue(dir, appleID string) error {
-	if _, err := Load(dir, appleID); err == nil {
-		return nil
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-	return (&State{
-		AppleID:     strings.TrimSpace(appleID),
-		AutoOnboard: true,
-		Onboarded:   false,
-		Phase:       "pending",
-		Message:     "未开通",
-	}).Save(dir)
 }
 
 func (s *State) Save(dir string) error {

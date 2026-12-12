@@ -14,11 +14,11 @@ import (
 )
 
 type fakeMaintainedLogin struct {
-	challenge                      bool
-	account                        string
-	listErr                        error
-	saveErr                        error
-	registered, saved, clientCalls int
+	challenge                                 bool
+	account                                   string
+	listErr                                   error
+	saveErr                                   error
+	registered, saved, clientCalls, listCalls int
 }
 
 func (s *fakeMaintainedLogin) NeedsTwoFactor() bool { return s.challenge }
@@ -31,6 +31,7 @@ func (s *fakeMaintainedLogin) RegisterDevice(appleservices.DeviceRegistration) e
 	return nil
 }
 func (s *fakeMaintainedLogin) AccountDevices() ([]appleservices.AccountDevice, error) {
+	s.listCalls++
 	return []appleservices.AccountDevice{{Name: "test-installation"}}, s.listErr
 }
 func (s *fakeMaintainedLogin) SaveSession() error { s.saved++; return s.saveErr }
@@ -165,10 +166,12 @@ func TestRuntimeAndStopAreBoundToProcess(t *testing.T) {
 
 type quotaCheckedLogin struct {
 	fakeMaintainedLogin
-	quotaErr error
+	quotaErr   error
+	quotaCalls int
 }
 
 func (l *quotaCheckedLogin) StorageInfo(context.Context) (*appleservices.StorageInfo, error) {
+	l.quotaCalls++
 	return &appleservices.StorageInfo{}, l.quotaErr
 }
 

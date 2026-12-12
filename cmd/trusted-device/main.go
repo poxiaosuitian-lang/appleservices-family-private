@@ -27,7 +27,6 @@ import (
 	"github.com/Laky-64/appleservices/internal/circle"
 	"github.com/Laky-64/appleservices/internal/control"
 	"github.com/Laky-64/appleservices/internal/hmesync"
-	"github.com/Laky-64/appleservices/internal/itunesstatus"
 	"github.com/Laky-64/appleservices/internal/mailsetup"
 	"github.com/Laky-64/appleservices/nativeadi"
 )
@@ -357,9 +356,9 @@ func run() (runErr error) {
 	verifiedOnStartup := false
 	var login *appleservices.Login
 	var reconnect reconnectGate
+	var checked *startupCheck
 	if *resumeSession {
-		var stillResumed bool
-		login, stillResumed, err = resumeWithReconnect(ctx,
+		login, checked, err = resumeWithReconnect(ctx,
 			func() (*appleservices.Login, error) {
 				return resumeSavedLogin(appleID, store, options...)
 			},
@@ -372,7 +371,7 @@ func run() (runErr error) {
 				return candidate, loginErr
 			},
 			password, &reconnect)
-		*resumeSession = stillResumed
+		*resumeSession = checked != nil
 	} else {
 		login, err = appleservices.BeginLogin(appleservices.Credentials{AppleID: appleID, Password: password}, store, options...)
 	}
@@ -513,19 +512,18 @@ func run() (runErr error) {
 	if ctx.Err() != nil {
 		return nil
 	}
-	fmt.Println("Apple accepted the registration request. Waiting for real AuthKit delivery; trusted-device reception is not yet verified.")
-	devices, err := active.AccountDevices()
+	var devices []appleservices.AccountDevice
+	if checked != nil {
+		devices, err = checked.devices, checked.deviceErr
+	} else {
+		fmt.Println("Apple accepted the registration request. Waiting for real AuthKit delivery; trusted-device reception is not yet verified.")
+		devices, err = active.AccountDevices()
+	}
+	if accountTerminalState(err) != "" {
+		return err
+	}
 	if ctx.Err() != nil {
 		return nil
-	}
-	// Verify iCloud live, independently of the device-management credential.
-	if *resumeSession {
-		if err != nil && !deviceAuthenticationExpired(err) {
-			return errors.New("saved device session was not accepted; reconnect with the current password")
-		}
-		if _, quotaErr := login.StorageInfo(ctx); quotaErr != nil {
-			return errors.New("saved iCloud session was not accepted; reconnect with the current password")
-		}
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "Could not verify account device status:", err)
@@ -554,15 +552,15 @@ func run() (runErr error) {
 		reconnect.blocked = false
 	}
 	if startedAsResume && !deviceManagementExpired {
-		var storeErr error
-		if passwordRemembered {
+		// A missing, corrupt or mismatched Store checkpoint is not permission
+		// to start a separate Store login when iCloud resumes.
+		_, storeErr := login.RestoreStorePurchaseSession(ctx)
+		if storeErr == nil && passwordRemembered && login.StorePurchaseSessionNeedsReauthentication() {
 			_, storeErr = login.CheckSkillStoragePurchaseSession(ctx, func() (string, error) {
 				codeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 				defer cancel()
 				return generateCode(codeCtx)
 			})
-		} else {
-			_, storeErr = login.RestoreStorePurchaseSession(ctx)
 		}
 		if accountTerminalState(storeErr) != "" {
 			return storeErr
@@ -674,16 +672,15 @@ func run() (runErr error) {
 	}
 	beginRenewal := func() (maintainedLogin, error) {
 		if renewalPending != nil {
-			return renewalPending, nil
+			candidate := renewalPending
+			renewalPending = nil // a failed adoption must not replay registration
+			return candidate, nil
 		}
 		if *resumeSession || passwordRemembered || reconnect.blocked {
 			return resumeSavedLogin(appleID, store, options...)
 		}
-		renewed, err := appleservices.BeginLogin(appleservices.Credentials{AppleID: appleID, Password: password}, store, options...)
-		if err == nil {
-			err = prepareRenewal(renewed)
-		}
-		return renewed, err
+		// Opting out of password storage does not expire a live session.
+		return active, nil
 	}
 	restrictAccount := func(terminal string, err error) control.Result {
 		renewalRecovery.stop()
@@ -703,21 +700,25 @@ func run() (runErr error) {
 		}
 		return restrictionResult(terminal)
 	}
-	renew := func() control.Result {
+	renewSessionFor := func(mode renewalMode) control.Result {
 		if status.VerificationRequired {
 			return control.Result{Stage: "verification-required", Message: "需要完成账号验证或重新连接，后台不会自动重复申请验证码"}
 		}
+		if renewalPending != nil {
+			if mode == checkSessionOnly {
+				return control.Result{Stage: "verification-required", Message: "等待完成账号验证"}
+			}
+			mode = adoptVerifiedLogin
+		}
 		status.LocalVerification = localVerificationNotAttempted
 		renewed, devices, err := renewWithReconnect(beginRenewal, func() (maintainedLogin, error) {
+			writeRuntimeDiagnostic(os.Stderr, time.Now(), "Renewal password fallback triggered by "+reconnect.fallbackReason)
 			candidate, loginErr := appleservices.BeginLogin(appleservices.Credentials{AppleID: appleID, Password: password}, store, options...)
 			if loginErr == nil {
 				loginErr = prepareRenewal(candidate)
 			}
 			return candidate, loginErr
-		}, accountID, registration, renewalPending != nil || !*resumeSession && !passwordRemembered && !reconnect.blocked, password, &reconnect)
-		if err != nil && reconnect.fallbackReason != "" {
-			writeRuntimeDiagnostic(os.Stderr, time.Now(), "Renewal password fallback triggered by "+reconnect.fallbackReason)
-		}
+		}, accountID, registration, mode, password, &reconnect)
 		deviceExpired := errors.Is(err, errDeviceSessionExpired)
 		if err != nil && !deviceExpired {
 			previousState := status.State
@@ -725,7 +726,7 @@ func run() (runErr error) {
 				return restrictAccount(terminal, err)
 			}
 			status.State = "refresh_failed"
-			renewalRecovery.afterFailure(err, reconnect.retryAt)
+			renewalRecovery.afterFailure(err)
 			if errors.Is(err, errVerificationRequired) || reconnect.blocked || reconnect.recovering || sessionAuthenticationRejected(err) {
 				// A failed password fallback may have no challenge to submit.
 				// Keep checking the saved session on the normal renewal tick.
@@ -766,7 +767,6 @@ func run() (runErr error) {
 		renewalPending = nil
 		status.VerificationRequired = false
 		renewalRecovery.stop()
-		reconnect.blocked = false
 		if panel != nil {
 			panel.SetReady(!*listenOnly && !deviceExpired)
 			ready, ok := active.(interface{ StorePurchaseSessionReady() bool })
@@ -792,6 +792,7 @@ func run() (runErr error) {
 		}
 		return control.Result{OK: true, Message: "登录已续期，设备列表已更新"}
 	}
+	renew := func() control.Result { return renewSessionFor(renewNormally) }
 	var hmeClient *icloud.HideMyEmailClient
 	securityAnswers := accountSecurityAnswers{store: store, appleID: appleID}
 	var accountManagementClient *icloud.AppleAccountClient
@@ -818,7 +819,6 @@ func run() (runErr error) {
 	}
 	autoHMEForward := make(chan struct{}, 1)
 	autoAppPassword := make(chan struct{}, 1)
-	autoITunes := make(chan struct{}, 1)
 	performAction := func(actionCtx context.Context, action, visibleRequestID, commandCode, commandLabel, commandNote string, answers []icloud.SecurityQuestionAnswer, birthday string) control.Result {
 		if action == "proxy-reload" {
 			if strings.TrimSpace(commandNote) == "" {
@@ -998,18 +998,7 @@ func run() (runErr error) {
 				return control.Result{Message: "无法初始化 iCloud 邮箱客户端", Stage: "primary-mail"}
 			}
 			mailClient.SetSecurityQuestionsProvider(securityAnswers)
-			res := primaryMailAction(actionCtx, *dir, appleID, password, generateCode, action == "mail-check", mailClient)
-			if action == "mail-ensure" {
-				if mailTask, err := mailsetup.Load(*dir, appleID); err == nil && mailTask.Phase == "ready" {
-					if itTask, err := itunesstatus.Load(*dir, appleID); err == nil && itTask.AutoOnboard && !itTask.Onboarded && itTask.Phase != "ready" {
-						select {
-						case autoITunes <- struct{}{}:
-						default:
-						}
-					}
-				}
-			}
-			return res
+			return primaryMailAction(actionCtx, *dir, appleID, password, generateCode, action == "mail-check", mailClient)
 		}
 		defer func() {
 			if panel != nil {
@@ -1714,6 +1703,9 @@ func run() (runErr error) {
 		}
 		if action == "devices" {
 			devices, err := active.AccountDevices()
+			if terminal := accountTerminalState(err); terminal != "" {
+				return restrictAccount(terminal, err)
+			}
 			if err != nil {
 				return deviceListFailure(err)
 			}
@@ -1835,13 +1827,6 @@ func run() (runErr error) {
 		timer := time.NewTimer(time.Second)
 		defer timer.Stop()
 		autoMail = timer.C
-	} else if !*listenOnly {
-		if itTask, err := itunesstatus.Load(*dir, appleID); err == nil && itTask.AutoOnboard && !itTask.Onboarded && itTask.Phase == "pending" {
-			select {
-			case autoITunes <- struct{}{}:
-			default:
-			}
-		}
 	}
 	// Reuse encrypted records; otherwise provision once after a paid-account
 	// login. The task's durable marker prevents replay after ambiguous creation.
@@ -1862,10 +1847,6 @@ func run() (runErr error) {
 			autoMail = nil // once per successful connection; no polling/retry loop
 			if task, err := mailsetup.Load(*dir, appleID); err == nil && task.Phase != "ready" {
 				performAction(ctx, "mail-ensure", "", "", "", "", nil, "")
-			}
-		case <-autoITunes:
-			if itTask, err := itunesstatus.Load(*dir, appleID); err == nil && itTask.AutoOnboard && !itTask.Onboarded && itTask.Phase != "ready" {
-				performAction(ctx, "itunes-onboard-us", "", "", "", "", nil, "")
 			}
 		case <-ctx.Done():
 			if errors.Is(ctx.Err(), context.Canceled) || (*listenFor > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
@@ -1931,10 +1912,9 @@ func run() (runErr error) {
 			if err := status.save(*dir); err != nil {
 				return err
 			}
-			if result.err == nil && (renewalRecovery.channel() != nil || status.State == "refresh_failed") {
-				// A restored push connection is evidence that the network is back.
-				// Retry the interrupted read/login without waiting for the normal tick.
-				renew()
+			if result.err == nil && renewalRecovery.onPushRestored() {
+				renewSessionFor(checkSessionOnly)
+				writeRuntimeDiagnostic(os.Stderr, time.Now(), "Post-push session check state="+status.State)
 			}
 		case command := <-panelCommands:
 			if command.Context.Err() != nil {
@@ -1946,7 +1926,6 @@ func run() (runErr error) {
 					result = restrictAccount(accountTerminalState(restriction), restriction)
 				} else if completed {
 					status.VerificationRequired = false
-					reconnect.blocked = false
 					result = renew()
 				}
 				command.Reply <- result
@@ -1960,11 +1939,12 @@ func run() (runErr error) {
 			queueHMEForwardAfterPurchase(result, autoAppPassword)
 			command.Reply <- result
 		case <-renewalRecovery.channel():
-			result := renew()
+			result := renewSessionFor(checkSessionOnly)
 			if result.OK {
 				writeRuntimeDiagnostic(os.Stderr, time.Now(), "Session restored after a temporary connection failure.")
 			}
 		case <-refresh.C:
+			renewalRecovery.stop()
 			result := renew()
 			if result.Stage == "device_identity_refresh_required" {
 				writeRuntimeDiagnostic(os.Stdout, time.Now(), "iCloud session verified. Device management requires verification.")

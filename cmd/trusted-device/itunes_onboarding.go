@@ -49,9 +49,6 @@ func itunesOnboardingAction(ctx context.Context, dir, appleID, customJSON string
 		}
 		state = &itunesstatus.State{AppleID: appleID}
 	}
-	if !checkOnly {
-		state.AutoOnboard = false
-	}
 	state.Phase = "checking"
 	state.Message = "正在检查"
 	_ = state.Save(dir)
@@ -68,7 +65,6 @@ func itunesOnboardingAction(ctx context.Context, dir, appleID, customJSON string
 	}
 	if info != nil && info.Ready {
 		state.Onboarded = true
-		state.AutoOnboard = false
 		state.Phase = "ready"
 		state.CountryRegion = info.CountryRegion
 		state.PaymentType = info.PaymentType
@@ -150,7 +146,6 @@ func itunesOnboardingAction(ctx context.Context, dir, appleID, customJSON string
 		return itunesOnboardingErrorResult("美区 iTunes Store 开通未完成", err)
 	}
 	state.Onboarded = true
-	state.AutoOnboard = false
 	state.Phase = "ready"
 	if info != nil {
 		state.CountryRegion = info.CountryRegion

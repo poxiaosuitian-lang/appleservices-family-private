@@ -26,17 +26,23 @@ type startupLogin interface {
 	StorageInfo(context.Context) (*appleservices.StorageInfo, error)
 }
 
-func resumeWithReconnect[T startupLogin](ctx context.Context, resume, fresh func() (T, error), password string, gate *reconnectGate) (login T, resumed bool, err error) {
+// A non-nil check belongs to the saved session whose iCloud access was
+// verified. A fresh login must read its own device list after registration.
+type startupCheck struct {
+	devices   []appleservices.AccountDevice
+	deviceErr error
+}
+
+func resumeWithReconnect[T startupLogin](ctx context.Context, resume, fresh func() (T, error), password string, gate *reconnectGate) (login T, check *startupCheck, err error) {
 	var zero T
-	resumed = true
+	check = &startupCheck{}
 	login, err = resume()
-	var deviceErr error
 	if err == nil {
 		_, err = login.Client()
 		if err == nil {
-			_, deviceErr = login.AccountDevices()
-			if deviceErr != nil && !deviceAuthenticationExpired(deviceErr) {
-				err = deviceErr
+			check.devices, check.deviceErr = login.AccountDevices()
+			if check.deviceErr != nil && !deviceAuthenticationExpired(check.deviceErr) {
+				err = check.deviceErr
 			}
 		}
 		if err == nil {
@@ -44,50 +50,57 @@ func resumeWithReconnect[T startupLogin](ctx context.Context, resume, fresh func
 		}
 	}
 	reconnectErr := err
-	if reconnectErr == nil && deviceAuthenticationExpired(deviceErr) {
+	if reconnectErr == nil && deviceAuthenticationExpired(check.deviceErr) {
 		reconnectErr = errDeviceSessionExpired
 	}
 	if !gate.allow(reconnectErr, password) {
-		return login, resumed, err
+		if err != nil {
+			return zero, nil, err
+		}
+		return login, check, nil
 	}
 	candidate, freshErr := fresh()
 	if freshErr == nil {
 		if err != nil || !candidate.NeedsTwoFactor() {
-			return candidate, false, nil
+			return candidate, nil, nil
 		}
 		// Keep the verified iCloud session online instead of stalling background
 		// startup on an interactive 2FA prompt; gate.blocked prevents retries.
-		return login, true, nil
+		return login, check, nil
 	}
 	// A successful iCloud check cannot override a restriction returned by
 	// the separate device authentication attempt.
 	if err != nil || accountTerminalState(freshErr) != "" {
-		return zero, false, freshErr
+		return zero, nil, freshErr
 	}
-	gate.deferHandshakeRetry(freshErr, time.Now())
 	if transientLoginFailure(freshErr) {
 		gate.blocked = false
 	}
-	return login, true, nil
+	return login, check, nil
 }
 
-func renewWithReconnect(begin, fresh func() (maintainedLogin, error), accountID string, registration appleservices.DeviceRegistration, register bool, password string, gate *reconnectGate) (maintainedLogin, []appleservices.AccountDevice, error) {
+type renewalMode uint8
+
+const (
+	checkSessionOnly renewalMode = iota // network recovery has no authority to start a login
+	renewNormally
+	adoptVerifiedLogin
+)
+
+func renewWithReconnect(begin, fresh func() (maintainedLogin, error), accountID string, registration appleservices.DeviceRegistration, mode renewalMode, password string, gate *reconnectGate) (maintainedLogin, []appleservices.AccountDevice, error) {
 	gate.fallbackReason = ""
-	login, devices, err := renewSessionMode(begin, accountID, registration, register)
-	if gate.allow(err, password) {
+	login, devices, err := renewSessionMode(begin, accountID, registration, mode == adoptVerifiedLogin)
+	if mode == renewNormally && gate.allow(err, password) {
 		gate.fallbackReason = renewalDiagnostic(err)
 		gate.recovering = true
 		candidate, loginErr := fresh()
 		if loginErr != nil {
+			// Only a transient login failure can allow another attempt on a
+			// later regular tick. A lost readback must never replay a login.
+			gate.blocked = !transientLoginFailure(loginErr)
 			err = loginErr
-			gate.deferHandshakeRetry(loginErr, time.Now())
 		} else {
 			login, devices, err = renewSession(func() (maintainedLogin, error) { return candidate, nil }, accountID, registration)
-		}
-		// A disconnected password request is not a rejected password or an OTP
-		// challenge. Leave it eligible for the next backed-off renewal.
-		if transientLoginFailure(err) {
-			gate.blocked = false
 		}
 	}
 	if err == nil {
@@ -100,34 +113,39 @@ func transientLoginFailure(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, errVerificationRequired) {
 		return false
 	}
+	if status := loginHTTPStatus(err); status != 0 {
+		return status/100 == 5
+	}
+	var temporary interface{ Temporary() bool }
+	return interruptedTransport(err) || (errors.As(err, &temporary) && temporary.Temporary())
+}
+
+func interruptedTransport(err error) bool {
+	if loginHTTPStatus(err) != 0 {
+		return false
+	}
 	var network net.Error
 	if errors.As(err, &network) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
-	var temporary interface{ Temporary() bool }
-	if errors.As(err, &temporary) && temporary.Temporary() {
-		return true
-	}
 	var storage *icloud.StorageError
 	if errors.As(err, &storage) {
-		return storage.HTTPStatus/100 == 5 || storage.Stage == "transport" || storage.Stage == "settings-transport"
-	}
-	var auth *gsa.AuthenticationError
-	if errors.As(err, &auth) {
-		return auth.HTTPStatus/100 == 5
+		return storage.Stage == "transport" || storage.Stage == "settings-transport"
 	}
 	var device *gsa.DeviceRequestError
 	if errors.As(err, &device) {
-		return device.Transport || device.HTTPStatus/100 == 5
+		return device.Transport
 	}
 	var delegate *icloud.DelegateError
-	return errors.As(err, &delegate) && (delegate.Transport || delegate.HTTPStatus/100 == 5)
+	return errors.As(err, &delegate) && delegate.Transport
 }
 
 // The retry timer is inactive while the session is healthy.
 type renewalRetry struct {
-	timer *time.Timer
-	delay time.Duration
+	timer       *time.Timer
+	delay       time.Duration
+	interrupted bool
+	pushUsed    bool
 }
 
 func (r *renewalRetry) channel() <-chan time.Time {
@@ -136,30 +154,50 @@ func (r *renewalRetry) channel() <-chan time.Time {
 	}
 	return r.timer.C
 }
+
 func (r *renewalRetry) stop() {
 	if r.timer != nil {
 		r.timer.Stop()
-		r.timer = nil
 	}
-	r.delay = 0
+	*r = renewalRetry{}
 }
+
 func (r *renewalRetry) schedule() {
 	if r.timer != nil {
 		r.timer.Stop()
 	}
+	if r.delay >= 2*time.Minute {
+		// Three short read retries per normal maintenance interval. A long
+		// outage must not leave every worker polling every few minutes.
+		r.timer = nil
+		return
+	}
 	if r.delay == 0 {
 		r.delay = 30 * time.Second
 	} else {
-		r.delay = min(2*r.delay, 5*time.Minute)
+		r.delay *= 2
 	}
 	r.timer = time.NewTimer(r.delay)
 }
 
-func (r *renewalRetry) afterFailure(err error, retryAt time.Time) {
-	if delay := time.Until(retryAt); delay > 0 {
-		r.stop()
-		r.timer = time.NewTimer(delay)
-	} else if transientLoginFailure(err) {
+func (r *renewalRetry) onPushRestored() bool {
+	// Only interrupted checks can be expedited. Never replay a rejection,
+	// rate limit, unknown failure or pending handshake on an APS event.
+	if !r.interrupted || r.pushUsed {
+		return false
+	}
+	r.pushUsed = true
+	r.interrupted = false
+	if r.timer != nil {
+		r.timer.Stop()
+		r.timer = nil
+	}
+	return true
+}
+
+func (r *renewalRetry) afterFailure(err error) {
+	if transientLoginFailure(err) {
+		r.interrupted = interruptedTransport(err)
 		r.schedule()
 	} else {
 		r.stop()
@@ -174,60 +212,58 @@ func savedLoginPassword(store any, appleID string) string {
 	return ""
 }
 
-// Password authentication is a fallback for explicit authentication rejection,
-// never for timeouts, network errors, rate limits, or a changed account binding.
-func sessionAuthenticationRejected(err error) bool {
-	if errors.Is(err, appleservices.ErrDeviceIdentityRefreshRequired) {
-		return true
-	}
-	status := 0
+func loginHTTPStatus(err error) int {
+	var auth *gsa.AuthenticationError
 	var device *gsa.DeviceRequestError
 	var storage *icloud.StorageError
 	var delegate *icloud.DelegateError
+	var response interface{ HTTPStatusCode() int }
 	switch {
+	case errors.As(err, &auth):
+		return auth.HTTPStatus
 	case errors.As(err, &device):
-		status = device.HTTPStatus
+		return device.HTTPStatus
 	case errors.As(err, &storage):
-		status = storage.HTTPStatus
+		return storage.HTTPStatus
 	case errors.As(err, &delegate):
-		status = delegate.HTTPStatus
+		return delegate.HTTPStatus
+	case errors.As(err, &response):
+		return response.HTTPStatusCode()
 	}
-	return status == 401 || status == 403
+	return 0
+}
+
+// Only an expired session can justify password fallback. A 403 may be a
+// permission denial, and a GSA rejection is already a login result.
+func sessionAuthenticationRejected(err error) bool {
+	var auth *gsa.AuthenticationError
+	if errors.As(err, &auth) {
+		return false
+	}
+	var device *gsa.DeviceRequestError
+	var storage *icloud.StorageError
+	var delegate *icloud.DelegateError
+	return errors.Is(err, appleservices.ErrDeviceIdentityRefreshRequired) ||
+		errors.As(err, &device) && !device.Transport && device.HTTPStatus == 401 ||
+		errors.As(err, &storage) && storage.HTTPStatus == 401 && storage.Stage != "transport" && storage.Stage != "settings-transport" ||
+		errors.As(err, &delegate) && !delegate.Transport && delegate.HTTPStatus == 401
 }
 
 type reconnectGate struct {
 	fallbackReason string
 	blocked        bool
 	recovering     bool
-	retryAt        time.Time
-	retries        int
 }
 
-// Only a failed handshake without a definitive response gets another password
-// attempt. Never replay a challenge or a failure while adopting a fresh login.
-func (g *reconnectGate) deferHandshakeRetry(err error, now time.Time) {
-	var auth *gsa.AuthenticationError
-	var response interface{ HTTPStatusCode() int }
-	if errors.As(err, &auth) || (errors.As(err, &response) && response.HTTPStatusCode()/100 == 4) || errors.Is(err, errVerificationRequired) ||
-		errors.Is(err, context.Canceled) || transientLoginFailure(err) || g.retries >= 2 {
-		return
-	}
-	g.retries++
-	delay := time.Minute
-	if g.retries == 2 {
-		delay = 5 * time.Minute
-	}
-	g.retryAt = now.Add(delay)
-}
-
+// Ambiguous login results leave the gate closed. Only a successful full
+// session check or a subsequent explicit login can clear a rejected attempt.
 func (g *reconnectGate) allow(err error, password string) bool {
-	if password == "" || accountTerminalState(err) != "" || (!sessionAuthenticationRejected(err) && !errors.Is(err, errDeviceSessionExpired)) {
+	if g.blocked || password == "" || accountTerminalState(err) != "" || transientLoginFailure(err) {
 		return false
 	}
-	if g.blocked && (g.retryAt.IsZero() || time.Now().Before(g.retryAt)) {
+	if !sessionAuthenticationRejected(err) && !errors.Is(err, errDeviceSessionExpired) {
 		return false
 	}
-	g.retryAt = time.Time{}
 	g.blocked = true
 	return true
 }
@@ -235,10 +271,14 @@ func (g *reconnectGate) allow(err error, password string) bool {
 // Terminal for this worker, not necessarily permanent for the account.
 func accountTerminalState(err error) string {
 	var auth *gsa.AuthenticationError
-	if !errors.As(err, &auth) {
-		return ""
+	if errors.As(err, &auth) {
+		return accountstate.FromCode(auth.Code)
 	}
-	return accountstate.FromCode(auth.Code)
+	var device *gsa.DeviceRequestError
+	if errors.As(err, &device) && !device.Transport {
+		return accountstate.FromCode(device.Code)
+	}
+	return ""
 }
 
 // Log only error classes and numeric response codes, including wrapped GSA errors.

@@ -206,6 +206,20 @@ func TestLastProcessErrorDoesNotExposeLogSecrets(t *testing.T) {
 	}
 }
 
+func TestLastProcessErrorMapsAmbiguousLoginResponse(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "worker.err")
+	for response, want := range map[string]string{
+		"HTTP 429": "限制", "HTTP 403": "拒绝", "HTTP 503": "暂时不可用", "empty 200": "未收到有效的登录结果",
+	} {
+		if err := os.WriteFile(path, []byte("private gsa: no usable response ("+response+")"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got := lastProcessError(path); !strings.Contains(got, want) || strings.Contains(got, "private") {
+			t.Fatalf("unexpected diagnostic for %s", response)
+		}
+	}
+}
+
 func TestLastProcessErrorMapsRejectedPasswordWithoutExposingLog(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "worker.err")
 	line := "trusted-device: gsa: complete rejected (protocol=s2k, ec=-22406) - server said: Enter the correct password for this Apple Account."

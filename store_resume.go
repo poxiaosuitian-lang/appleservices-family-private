@@ -77,6 +77,12 @@ func (l *Login) RestoreStorePurchaseSession(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
+// StorePurchaseSessionNeedsReauthentication reports an explicit rejection of
+// the account's Store credentials. Absent or unreadable checkpoints return false.
+func (l *Login) StorePurchaseSessionNeedsReauthentication() bool {
+	return l.storeCommerce.NeedsReauthentication()
+}
+
 func (l *Login) saveStorePurchaseSession() error {
 	store, ok := l.store.(protectedStorePersistence)
 	if !ok {
