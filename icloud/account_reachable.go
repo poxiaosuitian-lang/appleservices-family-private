@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Laky-64/appleservices/gsa"
+	"github.com/Laky-64/appleservices/internal/netdiag"
 	"github.com/Laky-64/appleservices/internal/srp"
 )
 
@@ -235,6 +237,18 @@ func (c *AppleAccountClient) authRequest(ctx context.Context, state *hmeAuthStat
 	return response, data, nil
 }
 
+func (c *AppleAccountClient) preAuthRequest(ctx context.Context, state *hmeAuthState, method, endpoint string, body []byte, headers http.Header) (*http.Response, []byte, error) {
+	response, data, err := c.authRequest(ctx, state, method, endpoint, body, headers)
+	if !isRetryablePreAuthTransportError(ctx, response, err) {
+		return response, data, err
+	}
+	closeIdleHTTPConnections(c.http)
+	if waitErr := waitPreAuthRetry(ctx); waitErr != nil {
+		return nil, nil, waitErr
+	}
+	return c.authRequest(ctx, state, method, endpoint, body, headers)
+}
+
 func (c *AppleAccountClient) Authenticate(ctx context.Context, password string, codeProvider func(context.Context) (string, error)) error {
 	if password == "" {
 		return ErrAccountManagementAuthenticationRequired
@@ -268,22 +282,31 @@ func (c *AppleAccountClient) Authenticate(ctx context.Context, password string, 
 	startHeaders.Set("Accept", "*/*")
 	startHeaders.Set("User-Agent", hmeWebUserAgent)
 	c.lastStage = "authorize"
-	response, _, err := c.authRequest(ctx, state, http.MethodGet, authBase+"/authorize/signin?"+query.Encode(), nil, startHeaders)
-	if err != nil || response.StatusCode < 200 || response.StatusCode >= 300 {
+	response, _, err := c.preAuthRequest(ctx, state, http.MethodGet, authBase+"/authorize/signin?"+query.Encode(), nil, startHeaders)
+	if err != nil {
+		return fmt.Errorf("Apple Account authentication could not be initialized (%s)", netdiag.Kind(err))
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return errors.New("Apple Account authentication could not be initialized")
 	}
 	federateBody, _ := json.Marshal(map[string]any{"accountName": c.appleID, "rememberMe": false})
 	c.lastStage = "federate"
-	response, _, err = c.authRequest(ctx, state, http.MethodPost, authBase+"/federate?isRememberMeEnabled=false", federateBody, c.authHeaders(state))
-	if err != nil || response.StatusCode < 200 || response.StatusCode >= 300 {
+	response, _, err = c.preAuthRequest(ctx, state, http.MethodPost, authBase+"/federate?isRememberMeEnabled=false", federateBody, c.authHeaders(state))
+	if err != nil {
+		return fmt.Errorf("Apple Account federation failed (%s)", netdiag.Kind(err))
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return errors.New("Apple Account federation failed")
 	}
 	params := srp.NewParams()
 	srpClient := srp.NewClient(params, c.appleID)
 	initBody, _ := json.Marshal(map[string]any{"a": base64.StdEncoding.EncodeToString(srpClient.PublicA().Bytes()), "accountName": c.appleID, "protocols": []string{"s2k", "s2k_fo"}})
 	c.lastStage = "srp-init"
-	response, initData, err := c.authRequest(ctx, state, http.MethodPost, authBase+"/signin/init", initBody, c.authHeaders(state))
-	if err != nil || response.StatusCode < 200 || response.StatusCode >= 300 {
+	response, initData, err := c.preAuthRequest(ctx, state, http.MethodPost, authBase+"/signin/init", initBody, c.authHeaders(state))
+	if err != nil {
+		return fmt.Errorf("Apple Account SRP challenge failed (%s)", netdiag.Kind(err))
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return errors.New("Apple Account SRP challenge failed")
 	}
 	var challenge struct {

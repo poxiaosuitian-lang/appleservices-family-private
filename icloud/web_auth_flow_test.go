@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -135,4 +136,123 @@ func TestWebAuthenticationNegotiatesProtocolAndKeepsRequestContext(t *testing.T)
 			}
 		})
 	}
+}
+
+func TestWebAuthRetriesPreCredentialInitTransportDropAndNeverReplaysComplete(t *testing.T) {
+	t.Run("transient-init-drop-recovers-and-submits-proof-once", func(t *testing.T) {
+		inits, completes := 0, 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/auth/authorize/signin":
+				w.Header().Set("scnt", "synthetic-context")
+				w.Write([]byte(`{}`))
+			case "/auth/federate":
+				w.Write([]byte(`{}`))
+			case "/auth/signin/init":
+				inits++
+				if inits == 1 {
+					if hj, ok := w.(http.Hijacker); ok {
+						if conn, _, err := hj.Hijack(); err == nil {
+							conn.Close()
+							return
+						}
+					}
+					t.Fatal("hijack unavailable")
+				}
+				var req struct{ A string }
+				if json.NewDecoder(r.Body).Decode(&req) != nil {
+					http.Error(w, "", 400)
+					return
+				}
+				A, _ := base64.StdEncoding.DecodeString(req.A)
+				salt, B, _, _ := webServerProofs("s2k", new(big.Int).SetBytes(A))
+				json.NewEncoder(w).Encode(map[string]any{"iteration": 1000, "salt": base64.StdEncoding.EncodeToString(salt), "b": base64.StdEncoding.EncodeToString(B), "c": "synthetic-challenge", "protocol": "s2k"})
+			case "/auth/signin/complete":
+				completes++
+				w.WriteHeader(401)
+				w.Write([]byte(`{"serviceErrors":[{"code":"-20101"}]}`))
+			default:
+				http.Error(w, "", 500)
+			}
+		}))
+		defer server.Close()
+		c := &HideMyEmailClient{appleID: "owner@example.test", serviceName: "mccgateway", authBase: server.URL + "/auth", sessionPath: filepath.Join(t.TempDir(), "session.json")}
+		err := c.Authenticate(context.Background(), "synthetic-password", nil)
+		if err == nil {
+			t.Fatal("expected controlled 401 stop after proof validation")
+		}
+		if inits != 2 {
+			t.Fatalf("expected 1 retry on pre-credential /signin/init transport drop, got %d attempts", inits)
+		}
+		if completes != 1 {
+			t.Fatalf("expected exactly 1 /signin/complete proof submission, got %d", completes)
+		}
+	})
+
+	t.Run("persistent-init-drop-surfaces-safe-kind", func(t *testing.T) {
+		inits := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/auth/authorize/signin", "/auth/federate":
+				w.Header().Set("Content-Type", "application/json")
+				w.Write([]byte(`{}`))
+			case "/auth/signin/init":
+				inits++
+				if hj, ok := w.(http.Hijacker); ok {
+					if conn, _, err := hj.Hijack(); err == nil {
+						conn.Close()
+						return
+					}
+				}
+				t.Fatal("hijack unavailable")
+			default:
+				http.Error(w, "", 500)
+			}
+		}))
+		defer server.Close()
+		c := &HideMyEmailClient{appleID: "owner@example.test", serviceName: "mccgateway", authBase: server.URL + "/auth", sessionPath: filepath.Join(t.TempDir(), "session.json")}
+		err := c.Authenticate(context.Background(), "synthetic-password", nil)
+		if err == nil || !strings.Contains(err.Error(), "Apple web SRP challenge failed (") || strings.Contains(err.Error(), server.URL) {
+			t.Fatalf("unexpected SRP init transport error: %v", err)
+		}
+		if inits != 2 {
+			t.Fatalf("expected at most 2 /signin/init attempts, got %d", inits)
+		}
+	})
+
+	t.Run("complete-transport-drop-is-never-replayed", func(t *testing.T) {
+		completes := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/auth/authorize/signin", "/auth/federate":
+				w.Write([]byte(`{}`))
+			case "/auth/signin/init":
+				var req struct{ A string }
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				A, _ := base64.StdEncoding.DecodeString(req.A)
+				salt, B, _, _ := webServerProofs("s2k", new(big.Int).SetBytes(A))
+				json.NewEncoder(w).Encode(map[string]any{"iteration": 1000, "salt": base64.StdEncoding.EncodeToString(salt), "b": base64.StdEncoding.EncodeToString(B), "c": "synthetic-challenge", "protocol": "s2k"})
+			case "/auth/signin/complete":
+				completes++
+				if hj, ok := w.(http.Hijacker); ok {
+					if conn, _, err := hj.Hijack(); err == nil {
+						conn.Close()
+						return
+					}
+				}
+				t.Fatal("hijack unavailable")
+			}
+		}))
+		defer server.Close()
+		c := &HideMyEmailClient{appleID: "owner@example.test", serviceName: "mccgateway", authBase: server.URL + "/auth", sessionPath: filepath.Join(t.TempDir(), "session.json")}
+		err := c.Authenticate(context.Background(), "synthetic-password", nil)
+		if err == nil || !strings.Contains(err.Error(), io.EOF.Error()) && !strings.Contains(strings.ToLower(err.Error()), "connection") {
+			t.Fatalf("expected transport error from dropped /signin/complete, got %v", err)
+		}
+		if completes != 1 {
+			t.Fatalf("/signin/complete was replayed on transport drop: %d attempts", completes)
+		}
+	})
 }

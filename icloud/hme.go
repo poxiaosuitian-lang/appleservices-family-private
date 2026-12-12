@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Laky-64/appleservices/gsa"
+	"github.com/Laky-64/appleservices/internal/netdiag"
 	"github.com/Laky-64/appleservices/internal/srp"
 )
 
@@ -258,6 +259,33 @@ func (c *HideMyEmailClient) authHeaders(state *hmeAuthState) http.Header {
 	return h
 }
 
+func closeIdleHTTPConnections(client *http.Client) {
+	if client == nil {
+		return
+	}
+	if tr, ok := client.Transport.(interface{ CloseIdleConnections() }); ok {
+		tr.CloseIdleConnections()
+	}
+}
+
+func isRetryablePreAuthTransportError(ctx context.Context, response *http.Response, err error) bool {
+	if err == nil || response != nil || (ctx != nil && ctx.Err() != nil) {
+		return false
+	}
+	return !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+}
+
+func waitPreAuthRetry(ctx context.Context) error {
+	timer := time.NewTimer(300 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 func (c *HideMyEmailClient) authRequest(ctx context.Context, state *hmeAuthState, method, endpoint string, body []byte, headers http.Header) (*http.Response, []byte, error) {
 	request, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
 	if err != nil {
@@ -275,6 +303,21 @@ func (c *HideMyEmailClient) authRequest(ctx context.Context, state *hmeAuthState
 		return response, nil, errors.New("Apple authentication response was invalid")
 	}
 	return response, data, nil
+}
+
+// preAuthRequest retries at most once on a pure transport drop before any
+// password proof is sent (e.g. a rotating proxy closing a keep-alive tunnel).
+// Never call it for /signin/complete, 2FA verification, or trust writes.
+func (c *HideMyEmailClient) preAuthRequest(ctx context.Context, state *hmeAuthState, method, endpoint string, body []byte, headers http.Header) (*http.Response, []byte, error) {
+	response, data, err := c.authRequest(ctx, state, method, endpoint, body, headers)
+	if !isRetryablePreAuthTransportError(ctx, response, err) {
+		return response, data, err
+	}
+	closeIdleHTTPConnections(c.http)
+	if waitErr := waitPreAuthRetry(ctx); waitErr != nil {
+		return nil, nil, waitErr
+	}
+	return c.authRequest(ctx, state, method, endpoint, body, headers)
 }
 
 // Authenticate creates a dedicated iCloud Web session. codeProvider runs only
@@ -334,23 +377,29 @@ func (c *HideMyEmailClient) authenticate(ctx context.Context, password string, c
 	startHeaders := make(http.Header)
 	startHeaders.Set("Accept", "*/*")
 	startHeaders.Set("User-Agent", hmeWebUserAgent)
-	response, _, err := c.authRequest(ctx, state, http.MethodGet, c.authBase+"/authorize/signin?"+query.Encode(), nil, startHeaders)
-	if err != nil || response.StatusCode < 200 || response.StatusCode >= 300 {
+	response, _, err := c.preAuthRequest(ctx, state, http.MethodGet, c.authBase+"/authorize/signin?"+query.Encode(), nil, startHeaders)
+	if err != nil {
+		return fmt.Errorf("Apple web authentication could not be initialized (%s)", netdiag.Kind(err))
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return errors.New("Apple web authentication could not be initialized")
 	}
 
 	federateBody, _ := json.Marshal(map[string]any{"accountName": c.appleID, "rememberMe": true})
-	response, _, err = c.authRequest(ctx, state, http.MethodPost, c.authBase+"/federate?isRememberMeEnabled=true", federateBody, c.authHeaders(state))
-	if err != nil || response.StatusCode < 200 || response.StatusCode >= 300 {
+	response, _, err = c.preAuthRequest(ctx, state, http.MethodPost, c.authBase+"/federate?isRememberMeEnabled=true", federateBody, c.authHeaders(state))
+	if err != nil {
+		return fmt.Errorf("Apple web account federation failed (%s)", netdiag.Kind(err))
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return errors.New("Apple web account federation failed")
 	}
 
 	params := srp.NewParams()
 	srpClient := srp.NewClient(params, c.appleID)
 	initBody, _ := json.Marshal(map[string]any{"a": base64.StdEncoding.EncodeToString(srpClient.PublicA().Bytes()), "accountName": c.appleID, "protocols": []string{"s2k", "s2k_fo"}})
-	response, initData, err := c.authRequest(ctx, state, http.MethodPost, c.authBase+"/signin/init", initBody, c.authHeaders(state))
+	response, initData, err := c.preAuthRequest(ctx, state, http.MethodPost, c.authBase+"/signin/init", initBody, c.authHeaders(state))
 	if err != nil {
-		return errors.New("Apple web SRP challenge failed")
+		return fmt.Errorf("Apple web SRP challenge failed (%s)", netdiag.Kind(err))
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return fmt.Errorf("SRP init: %w", primaryMailLoginError(response.StatusCode, initData))
