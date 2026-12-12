@@ -10,6 +10,7 @@ import (
 	"time"
 
 	appleservices "github.com/Laky-64/appleservices"
+	"github.com/Laky-64/appleservices/gsa"
 	"github.com/Laky-64/appleservices/icloud"
 	"github.com/Laky-64/appleservices/internal/control"
 	"github.com/Laky-64/appleservices/nativeadi"
@@ -89,6 +90,9 @@ func (s *Server) acceptedStorageAction(parent context.Context, account *Account,
 	}
 	ctx, cancel := context.WithTimeout(parent, 45*time.Second)
 	defer cancel()
+	if proxyURL := s.effectiveProxyForDir(account.Dir, account.AppleID); proxyURL != "" {
+		ctx = gsa.WithProxyURL(ctx, proxyURL)
+	}
 	client, err := nativeadi.NewClient(nativeadi.Config{LibraryPath: s.config.Library, ProfileDir: profile, Python: s.config.Python, Identifier: device.Identifier, Serial: device.SerialNumber, PushToken: hardware.Push.Token, Model: device.Model, BoardID: device.BoardID})
 	if err != nil {
 		return control.Result{Message: "无法加载账号 Mac 身份", Stage: "accepted-checkpoint"}

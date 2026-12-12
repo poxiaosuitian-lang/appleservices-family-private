@@ -1,8 +1,13 @@
 package icloud
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/Laky-64/appleservices/gsa"
 )
 
 func TestResolveStorageEndpointSubstitutesOnlyAppleTemplate(t *testing.T) {
@@ -80,5 +85,42 @@ func TestResolveQuotaUpdateEndpointUsesNativePlaceholders(t *testing.T) {
 	got, err := ResolveQuotaUpdateEndpoint(data, "a+b@example.com", "123")
 	if err != nil || got != "https://p01-quota.icloud.com/upgrade/a%2Bb%40example.com/123/123" {
 		t.Fatalf("endpoint=%q err=%v", got, err)
+	}
+}
+
+func TestStorageHTTPClientUsesAppleRootAndGlobalProxy(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	t.Setenv("NO_PROXY", "*")
+	t.Setenv("APPLESERVICES_SOCKS_PROXY", "ftp://127.0.0.1:1080")
+	client, cleanup := newStorageHTTPClient()
+	defer cleanup()
+
+	transport, ok := client.Transport.(*http.Transport)
+	if !ok || transport.TLSClientConfig == nil || transport.TLSClientConfig.RootCAs == nil {
+		t.Fatal("storage HTTP client did not attach Apple Root CA transport")
+	}
+	resp, err := client.Get(server.URL)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if err == nil {
+		t.Fatal("storage HTTP client ignored APPLESERVICES_SOCKS_PROXY and connected directly")
+	}
+
+	t.Setenv("APPLESERVICES_SOCKS_PROXY", "")
+	req, err := http.NewRequestWithContext(gsa.WithProxyURL(context.Background(), "ftp://127.0.0.1:1080"), http.MethodGet, server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err = client.Do(req)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if err == nil {
+		t.Fatal("storage HTTP client ignored per-context proxy override")
 	}
 }

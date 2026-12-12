@@ -12,8 +12,19 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Laky-64/appleservices/gsa"
 	"howett.net/plist"
 )
+
+func newStorageHTTPClient() (*http.Client, func()) {
+	transport := gsa.AppleRootTransport().(*http.Transport)
+	client := &http.Client{
+		Transport:     transport,
+		Timeout:       30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	return client, transport.CloseIdleConnections
+}
 
 // StorageInfo intentionally contains no endpoint URLs or authentication tokens.
 type StorageInfo struct {
@@ -88,7 +99,8 @@ func FetchAccountSettings(ctx context.Context, dsid, adsid, token string, header
 	request.Header.Set("X-MMe-Language", "en")
 	request.Header.Set("Accept", "application/x-plist")
 	request.Header.Set("User-Agent", "com.apple.iCloudHelper/282 CFNetwork/1408.0.4 Darwin/22.5.0")
-	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client, cleanup := newStorageHTTPClient()
+	defer cleanup()
 	response, err := client.Do(request)
 	if err != nil {
 		return nil, &StorageError{Stage: "settings-transport"}
@@ -254,7 +266,8 @@ func FetchStorageInfo(ctx context.Context, sd map[string]any, appleID, dsid, ads
 	if udid := request.Header.Get("X-Mme-Device-Id"); udid != "" {
 		request.Header.Set("X-Client-UDID", strings.ToLower(udid))
 	}
-	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client, cleanup := newStorageHTTPClient()
+	defer cleanup()
 	response, err := client.Do(request)
 	if err != nil {
 		return nil, &StorageError{Stage: "transport"}

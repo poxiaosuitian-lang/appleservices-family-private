@@ -117,17 +117,40 @@ func validateProxyURL(u *url.URL) error {
 	return nil
 }
 
-// ApplyGlobalProxy configures transport to dynamically obey the process's
-// APPLESERVICES_SOCKS_PROXY setting (with SOCKS5 authentication and remote DNS
-// resolution, or HTTP/HTTPS proxy). Clearing APPLESERVICES_SOCKS_PROXY reverts
-// immediately to direct/system routing without recreating the transport.
+type proxyContextKey struct{}
+
+// WithProxyURL attaches an explicit proxy URL to ctx so AppleRootTransport and
+// ApplyGlobalProxy can route a single request through a per-account proxy
+// without mutating process-wide environment variables.
+func WithProxyURL(ctx context.Context, raw string) context.Context {
+	trimmed := strings.TrimSpace(raw)
+	if ctx == nil || trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, proxyContextKey{}, trimmed)
+}
+
+func effectiveProxyForContext(ctx context.Context) string {
+	if ctx != nil {
+		if raw, ok := ctx.Value(proxyContextKey{}).(string); ok && strings.TrimSpace(raw) != "" {
+			return strings.TrimSpace(raw)
+		}
+	}
+	return strings.TrimSpace(os.Getenv("APPLESERVICES_SOCKS_PROXY"))
+}
+
+// ApplyGlobalProxy configures transport to dynamically obey either a per-request
+// context proxy (WithProxyURL) or the process's APPLESERVICES_SOCKS_PROXY
+// setting (with SOCKS5 authentication and remote DNS resolution, or HTTP/HTTPS
+// proxy). Clearing APPLESERVICES_SOCKS_PROXY reverts immediately to
+// direct/system routing without recreating the transport.
 func ApplyGlobalProxy(transport *http.Transport) {
 	if transport == nil {
 		return
 	}
 	baseDialer := &net.Dialer{Timeout: 25 * time.Second, KeepAlive: 30 * time.Second}
 	transport.Proxy = func(req *http.Request) (*url.URL, error) {
-		raw := strings.TrimSpace(os.Getenv("APPLESERVICES_SOCKS_PROXY"))
+		raw := effectiveProxyForContext(req.Context())
 		if raw == "" {
 			return http.ProxyFromEnvironment(req)
 		}
@@ -141,7 +164,7 @@ func ApplyGlobalProxy(transport *http.Transport) {
 		return nil, nil
 	}
 	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		raw := strings.TrimSpace(os.Getenv("APPLESERVICES_SOCKS_PROXY"))
+		raw := effectiveProxyForContext(ctx)
 		if raw != "" {
 			u, err := ParseProxyURL(raw)
 			if err != nil {

@@ -157,10 +157,12 @@ APPLESERVICES_APPLEID=owner@example.test
 secret token=super-secret-pet
 icloud: /setup/signin/v2/login refused (HTTP 401) ErrorID=UNAUTHORIZED protocolVersion=2
 icloud: /setup/signin/v2/login refused (HTTP 400) reason-code=3005
+icloud: storage transport failed (HTTP 0)
+fresh authentication requires a new 2FA challenge
 Account limit reached. status=1
 `)
 	got := safeActivationDetail(output)
-	for _, want := range []string{"HTTP 401", "ErrorID=UNAUTHORIZED", "HTTP 400", "reason-code=3005", "Account limit reached.", "status=1"} {
+	for _, want := range []string{"HTTP 401", "ErrorID=UNAUTHORIZED", "HTTP 400", "reason-code=3005", "storage transport failed", "HTTP 0", "transport failed"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("safeActivationDetail(%q) missing %q", got, want)
 		}
@@ -169,6 +171,9 @@ Account limit reached. status=1
 		if strings.Contains(got, secret) {
 			t.Fatalf("safeActivationDetail leaked sensitive value %q: %q", secret, got)
 		}
+	}
+	if detail := safeActivationDetail([]byte("fresh authentication requires a new 2FA challenge\nAccount limit reached. status=1\n")); !strings.Contains(detail, "requires a new 2FA challenge") || !strings.Contains(detail, "Account limit reached.") || !strings.Contains(detail, "status=1") {
+		t.Fatalf("safeActivationDetail missed 2FA/account-limit detail: %q", detail)
 	}
 }
 
@@ -213,5 +218,11 @@ func TestActivationDelegateOutcomeClassifiers(t *testing.T) {
 	}
 	if activationDelegateSucceeded(okOutput, os.ErrInvalid) || activationDelegateSucceeded([]byte("delegate accepted; mme-token-present=false\nquota accepted;"), nil) {
 		t.Fatal("accepted incomplete delegate output")
+	}
+	if !isActivationDelegateTransportRetryable([]byte("Mac NAC attached; validation-bytes=517\nicloud: /setup/signin/v2/login transport failed\n")) {
+		t.Fatal("failed to recognize retryable pre-acceptance delegate transport failure")
+	}
+	if isActivationDelegateTransportRetryable([]byte("Mac NAC attached; validation-bytes=517\ndelegate accepted; mme-token-present=true\nicloud: storage transport failed (HTTP 0)\n")) {
+		t.Fatal("incorrectly marked post-delegate storage failure as full delegate retryable")
 	}
 }

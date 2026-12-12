@@ -177,3 +177,35 @@ func TestInvalidGlobalProxyDoesNotConnectDirectly(t *testing.T) {
 		})
 	}
 }
+
+func TestWithProxyURLOverridesProcessEnvPerRequest(t *testing.T) {
+	t.Setenv("APPLESERVICES_SOCKS_PROXY", "http://envuser:envpass@127.0.0.1:7777")
+	transport := &http.Transport{}
+	ApplyGlobalProxy(transport)
+	defer transport.CloseIdleConnections()
+
+	ctx := WithProxyURL(context.Background(), "http://ctxuser:ctxpass@127.0.0.1:8888")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://setup.icloud.com/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := transport.Proxy(req)
+	if err != nil {
+		t.Fatalf("transport.Proxy with context proxy: %v", err)
+	}
+	if got == nil || got.String() != "http://ctxuser:ctxpass@127.0.0.1:8888" {
+		t.Fatalf("got proxy %v, want context override", got)
+	}
+
+	plainReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://setup.icloud.com/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = transport.Proxy(plainReq)
+	if err != nil {
+		t.Fatalf("transport.Proxy without context proxy: %v", err)
+	}
+	if got == nil || got.String() != "http://envuser:envpass@127.0.0.1:7777" {
+		t.Fatalf("got proxy %v, want process env fallback", got)
+	}
+}

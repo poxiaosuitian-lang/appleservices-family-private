@@ -168,6 +168,11 @@ func isActivationDelegateUnauthorized(output []byte) bool {
 	return strings.Contains(string(output), "HTTP 401") || strings.Contains(string(output), "ErrorID=UNAUTHORIZED")
 }
 
+func isActivationDelegateTransportRetryable(output []byte) bool {
+	text := string(output)
+	return strings.Contains(text, "transport failed") && !strings.Contains(text, "delegate accepted; mme-token-present=true")
+}
+
 func activationDelegateSucceeded(output []byte, err error) bool {
 	return err == nil &&
 		strings.Contains(string(output), "delegate accepted; mme-token-present=true") &&
@@ -175,11 +180,16 @@ func activationDelegateSucceeded(output []byte, err error) bool {
 }
 
 var activationDetailPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`HTTP\s+\d{3}`),
+	regexp.MustCompile(`HTTP\s+\d{1,3}`),
 	regexp.MustCompile(`ErrorID=[A-Za-z0-9_.-]+`),
 	regexp.MustCompile(`reason-code=[0-9A-Za-z_-]+`),
 	regexp.MustCompile(`status=[0-9-]+`),
 	regexp.MustCompile(`Account limit reached\.?`),
+	regexp.MustCompile(`storage\s+[a-z-]+\s+failed`),
+	regexp.MustCompile(`transport failed`),
+	regexp.MustCompile(`requires a new 2FA challenge`),
+	regexp.MustCompile(`nativeadi:\s*[A-Za-z0-9 _-]+`),
+	regexp.MustCompile(`context deadline exceeded`),
 }
 
 func safeActivationDetail(output []byte) string {
@@ -349,7 +359,7 @@ func (s *Server) acceptActivationTerms(ctx context.Context, root string, account
 	helper := filepath.Join(filepath.Dir(s.config.Worker), "accountsetupcheck.exe")
 	termsDump := filepath.Join(workDir, "terms.html")
 	_, _ = s.runActivationCmd(ctx, root, account.Dir, account.AppleID, helper,
-		"-dir", account.Dir, "-resume", resumePath, "-accept-terms", "-expected-terms", approvedTuple, "-dump", termsDump)
+		"-dir", account.Dir, "-resume", resumePath, "-accept-terms", "-terms-only", "-expected-terms", approvedTuple, "-dump", termsDump)
 	return readTermsReceipt(termsDump + ".update.json")
 }
 
@@ -429,6 +439,11 @@ func (s *Server) submitActivationDelegate(ctx context.Context, root string, acco
 	}
 	checkpoint := filepath.Join(workDir, "icloud-accepted.json")
 	output, err := s.runActivationCmd(ctx, root, account.Dir, account.AppleID, helper, buildArgs([]string{"-resume", resumePath}, "delegate.plist", checkpoint)...)
+	if !activationDelegateSucceeded(output, err) && isActivationDelegateTransportRetryable(output) && ctx.Err() == nil {
+		retryCheckpoint := filepath.Join(workDir, "icloud-accepted-retry.json")
+		retryOutput, retryErr := s.runActivationCmd(ctx, root, account.Dir, account.AppleID, helper, buildArgs([]string{"-resume", resumePath}, "delegate-retry.plist", retryCheckpoint)...)
+		checkpoint, output, err = retryCheckpoint, retryOutput, retryErr
+	}
 	if !activationDelegateSucceeded(output, err) && isActivationDelegateUnauthorized(output) && password != "" {
 		refreshedGSA := filepath.Join(workDir, "gsa-delegate-refreshed.json")
 		refreshedCheckpoint := filepath.Join(workDir, "icloud-accepted-refreshed.json")
