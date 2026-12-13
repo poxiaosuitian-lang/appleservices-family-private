@@ -16,9 +16,16 @@ const web = path.join(__dirname, '../internal/dashboard/web');
       const url = new URL(route.request().url());
       if (url.hostname !== 'dashboard.test') return route.abort();
       if (url.pathname === '/api/view') return route.fulfill({json:view});
+      if (url.pathname === '/api/proxy') return route.fulfill({json:{configured:false}});
       if (url.pathname === '/api/action') {
         const body = route.request().postDataJSON();
         calls.push(body.action);
+        if (body.action === 'itunes-check-us') {
+          assert.equal(url.searchParams.get('account'), 'fixture');
+          view.itunes_store = {phase:'missing', country_region:'United States', onboarded:false};
+          view.store_region_code = 'US';
+          return route.fulfill({json:{ok:true, stage:'itunes-onboard-missing'}});
+        }
         if (['code','local-device-code'].includes(body.action)) return new Promise(resolve => {
           const owner = url.searchParams.get('account');
           codeResponse = async () => {
@@ -116,6 +123,41 @@ const web = path.join(__dirname, '../internal/dashboard/web');
     view.code_ready = true; await render();
     assert(await page.locator('#codeButton').isDisabled());
     view.status = {pid:1,running:true,authenticated:true,state:'online'}; await render();
+    const region = page.locator('#storeRegion');
+    const beforeRegion = calls.length;
+    assert.equal(await region.innerText(), '查地区');
+    assert.equal(calls.length, beforeRegion);
+    await region.click();
+    await page.waitForFunction(() => !busy && document.getElementById('storeRegionLabel').textContent === '美区');
+    assert.deepEqual(calls.slice(beforeRegion), ['itunes-check-us']);
+    assert.equal(await page.locator('#itunesStoreBadge').innerText(), '未开通');
+    for (const width of [390,1280]) {
+      await page.setViewportSize({width,height:900});
+      const online = await page.locator('#statusBadge').boundingBox();
+      const chip = await region.boundingBox();
+      assert(chip.x >= online.x+online.width && Math.abs(chip.y-online.y)<4 && chip.x+chip.width<=width);
+    }
+    view.store_region_code = 'DE';
+    view.itunes_store = {phase:'missing', country_region:'Germany'};
+    view.status.auto_approve_requests = false;
+    await render();
+    assert.equal(await region.innerText(),'德区');
+    assert.equal(await page.locator('#requestTag').textContent(),'手动审批');
+    view.pending = {id:'fixture-request',received_at:new Date().toISOString()};
+    await render();
+    assert.match(await page.locator('#requestText').textContent(), /手动审批/);
+    assert.equal(await page.locator('#requestActions').getAttribute('hidden'),null);
+    delete view.pending;
+    delete view.status.auto_approve_requests;
+    delete view.store_region_code;
+    view.itunes_store = {phase:'blocked', country_region:'Germany'};
+    await render();
+    assert.equal(await region.innerText(),'检查失败');
+    assert(await page.locator('#requestActions').isHidden());
+    delete view.itunes_store;
+    await render();
+    assert.equal(await region.innerText(),'查地区');
+    assert.deepEqual(calls.slice(beforeRegion), ['itunes-check-us']);
     view.status.state = 'device_identity_refresh_required';
     Object.assign(view.accounts[0], view.status);
     await render();

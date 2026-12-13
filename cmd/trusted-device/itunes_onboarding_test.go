@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/Laky-64/appleservices/icloud"
@@ -28,6 +30,23 @@ func (f *fakeUSStoreOnboarder) OnboardUSStore(_ context.Context, addr icloud.USS
 	f.lastAddr = addr
 	f.ready = true
 	return &icloud.StoreOnboardingInfo{Ready: true, State: "completed", CountryRegion: "United States", PaymentType: "None", BillingState: addr.State, PostalCode: addr.PostalCode}, nil
+}
+
+func TestStoreRegionCheckLeavesNetworkSettingsUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("APPLESERVICES_SOCKS_PROXY", "fixture")
+	marker := filepath.Join(dir, onboardingProxyMarkerFile)
+	if err := os.WriteFile(marker, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeUSStoreOnboarder{ready: true}
+	res := itunesOnboardingAction(context.Background(), dir, "owner@example.test", "", true, fake, nil)
+	if !res.OK || fake.checked != 1 || fake.onboarded != 0 {
+		t.Fatalf("unexpected check result: %+v", res)
+	}
+	if _, err := os.Stat(marker); err != nil || os.Getenv("APPLESERVICES_SOCKS_PROXY") != "fixture" {
+		t.Fatal("read-only check changed network settings")
+	}
 }
 
 func TestITunesOnboardingActionSkipsWhenAlreadyReady(t *testing.T) {

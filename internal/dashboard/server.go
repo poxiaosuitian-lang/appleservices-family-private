@@ -79,6 +79,7 @@ type Server struct {
 	newRecoveryClient  func() recoveryClient
 }
 type Status struct {
+	AutoApproveRequests  *bool           `json:"auto_approve_requests,omitempty"`
 	Build                *buildinfo.Info `json:"build,omitempty"`
 	PasswordRemembered   bool            `json:"password_remembered"`
 	LocalVerification    string          `json:"local_verification,omitempty"`
@@ -106,6 +107,7 @@ type view struct {
 	AppPassword                  *apppassword.Status             `json:"app_password,omitempty"`
 	PrimaryMail                  *mailsetup.State                `json:"primary_mail,omitempty"`
 	ITunesStore                  *itunesstatus.State             `json:"itunes_store,omitempty"`
+	StoreRegionCode              string                          `json:"store_region_code,omitempty"`
 	GiftCardAvailable            bool                            `json:"gift_card_available"`
 	PurchasePreparationAvailable bool                            `json:"purchase_preparation_available"`
 	StoreSessionReady            *bool                           `json:"store_session_ready,omitempty"`
@@ -1118,6 +1120,9 @@ func (s *Server) snapshotFor(ctx context.Context, id string) view {
 		result.LoginAccount = account.AppleID
 		result.PrimaryMail, _ = mailsetup.Load(account.Dir, account.AppleID)
 		result.ITunesStore, _ = itunesstatus.Load(account.Dir, account.AppleID)
+		if store := result.ITunesStore; store != nil && (store.Phase == "ready" || store.Phase == "missing") {
+			result.StoreRegionCode = icloud.StoreRegionCode(store.CountryRegion)
+		}
 		result.AppPassword, _ = apppassword.Load(account.Dir, account.AppleID)
 		result.SecurityQuestions = readSecurityQuestionsStatus(account)
 		result.ICloudActivated = acceptedCheckpointReady(account.Dir, account.AppleID)
@@ -1167,6 +1172,12 @@ func (s *Server) snapshotFor(ctx context.Context, id string) view {
 	}
 	if account != nil && !result.Status.PasswordRemembered && hasSavedLoginPassword(account.Dir, account.AppleID) {
 		result.Status.PasswordRemembered = true
+	}
+	// The worker may predate this dashboard or use different startup settings.
+	// Only advertise automatic approval when the live worker confirms it.
+	if result.Status.Running {
+		mode := result.Status.AutoApproveRequests
+		result.AutoApproveRequests = result.ControlReady && result.CodeReady && mode != nil && *mode
 	}
 	if accountstate.Restricted(result.Status.State) {
 		result.AutoApproveRequests, result.ActivationReady = false, false

@@ -248,7 +248,7 @@ func parseUSAccountSummaryStatus(data []byte, expectedEmail string) (*StoreOnboa
 	if strings.Contains(lower, "welcome to the app store") || strings.Contains(lower, "not yet been used with the itunes store") {
 		return &StoreOnboardingInfo{Ready: false, State: "missing"}, nil
 	}
-	if !strings.Contains(lower, "account settings") {
+	if !strings.Contains(lower, "account settings") && !strings.Contains(text, "账户设置") && !strings.Contains(text, "帳號設定") {
 		return &StoreOnboardingInfo{Ready: false, State: "missing"}, nil
 	}
 	if expectedEmail != "" {
@@ -266,10 +266,7 @@ func parseUSAccountSummaryStatus(data []byte, expectedEmail string) (*StoreOnboa
 			return nil, onboardingFailure("summary-account-binding")
 		}
 	}
-	info := &StoreOnboardingInfo{State: "missing"}
-	if strings.Contains(lower, "united states") {
-		info.CountryRegion = "United States"
-	}
+	info := &StoreOnboardingInfo{State: "missing", CountryRegion: summaryCountry(text)}
 	if strings.Contains(lower, "no credit card on file") || strings.Contains(lower, "payment type: none") {
 		info.PaymentType = "None"
 	} else if strings.Contains(lower, "payment type:") {
@@ -544,7 +541,7 @@ func verifyUSAccountSummary(data []byte, expectedEmail string, addr USStoreBilli
 		}
 	}
 	lower := strings.ToLower(text)
-	if !strings.Contains(lower, "united states") {
+	if summaryCountry(text) != "United States" {
 		return onboardingFailure("summary-country")
 	}
 	if !strings.Contains(lower, "no credit card on file") && !strings.Contains(lower, "payment type: none") {

@@ -23,9 +23,8 @@ var resolveUSOnboardingAddress = icloud.FetchAddrToolUSBillingAddress
 
 const onboardingProxyMarkerFile = "onboarding-proxy.json"
 
-// clearOnboardingProxyAfterITunes ends the new-account onboarding proxy phase
-// as soon as US iTunes Store is confirmed ready, switching this worker back to
-// direct / local Clash routing immediately.
+// Only explicit onboarding may change network settings. Account summary
+// checks are also used to look up the Store region.
 func clearOnboardingProxyAfterITunes(dir string) bool {
 	markerPath := filepath.Join(dir, onboardingProxyMarkerFile)
 	hadMarker := false
@@ -57,13 +56,13 @@ func itunesOnboardingAction(ctx context.Context, dir, appleID, customJSON string
 	defer done()
 
 	info, err := client.CheckUSStoreOnboarding(queryCtx, code)
-	if err != nil {
+	if err != nil || info == nil {
 		state.Phase = "blocked"
-		state.Message = "未开通"
+		state.Message = "检查失败"
 		_ = state.Save(dir)
 		return itunesOnboardingErrorResult("美区 iTunes Store 状态检查未完成", err)
 	}
-	if info != nil && info.Ready {
+	if info.Ready {
 		state.Onboarded = true
 		state.Phase = "ready"
 		state.CountryRegion = info.CountryRegion
@@ -71,7 +70,7 @@ func itunesOnboardingAction(ctx context.Context, dir, appleID, customJSON string
 		state.Message = "已开通"
 		_ = state.Save(dir)
 		msg := "美区 iTunes Store 已开通"
-		if clearOnboardingProxyAfterITunes(dir) {
+		if !checkOnly && clearOnboardingProxyAfterITunes(dir) {
 			msg += "，已自动切回本机网络 / Clash"
 		}
 		return control.Result{OK: true, Stage: "itunes-onboard-completed", Message: msg, StoreOnboarding: info}
@@ -79,10 +78,8 @@ func itunesOnboardingAction(ctx context.Context, dir, appleID, customJSON string
 	if checkOnly {
 		state.Onboarded = false
 		state.Phase = "missing"
-		if info != nil {
-			state.CountryRegion = info.CountryRegion
-			state.PaymentType = info.PaymentType
-		}
+		state.CountryRegion = info.CountryRegion
+		state.PaymentType = info.PaymentType
 		state.Message = "未开通"
 		_ = state.Save(dir)
 		return control.Result{OK: true, Stage: "itunes-onboard-missing", Message: "美区 iTunes Store 未开通", StoreOnboarding: info}

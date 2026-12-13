@@ -14,6 +14,7 @@ import (
 
 	"github.com/Laky-64/appleservices/internal/control"
 	"github.com/Laky-64/appleservices/internal/hmesync"
+	"github.com/Laky-64/appleservices/internal/itunesstatus"
 )
 
 func TestDashboardRejectsCrossOriginAndMissingCapability(t *testing.T) {
@@ -66,6 +67,35 @@ func TestDashboardReportsItsBuildAndLeavesLegacyWorkerBuildUnknown(t *testing.T)
 	}
 }
 
+func TestSnapshotUsesSelectedAccountsVerifiedStoreRegion(t *testing.T) {
+	s, err := New(Config{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.listener.Close()
+	a := &Account{ID: "a", AppleID: "a@example.test", Dir: t.TempDir()}
+	b := &Account{ID: "b", AppleID: "b@example.test", Dir: t.TempDir()}
+	s.accounts = []*Account{a, b}
+	store := itunesstatus.State{AppleID: a.AppleID, CountryRegion: "United States"}
+	for _, tt := range []struct{ phase, want string }{
+		{"missing", "US"}, {"checking", ""}, {"blocked", ""}, {"pending", ""}, {"ready", "US"},
+	} {
+		store.Phase = tt.phase
+		if err := store.Save(a.Dir); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.snapshotFor(context.Background(), a.ID).StoreRegionCode; got != tt.want {
+			t.Fatalf("%s returned %q, want %q", tt.phase, got, tt.want)
+		}
+	}
+	if err := store.Save(b.Dir); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.snapshotFor(context.Background(), b.ID).StoreRegionCode; got != "" {
+		t.Fatalf("another account's region was displayed: %q", got)
+	}
+}
+
 func TestDashboardFiltersRuntimeSecretsAndBindsDaemonPID(t *testing.T) {
 	dir := t.TempDir()
 	executable, err := os.Executable()
@@ -100,6 +130,22 @@ func TestDashboardFiltersRuntimeSecretsAndBindsDaemonPID(t *testing.T) {
 	result = server.snapshot(context.Background())
 	if result.StoreSessionReady == nil || *result.StoreSessionReady {
 		t.Fatal("cleared commerce availability remained ready")
+	}
+	// A restarted dashboard does not change the existing worker's mode.
+	server.config.AutoApproveRequests = true
+	controller.SetReady(true)
+	if server.snapshot(context.Background()).AutoApproveRequests {
+		t.Fatal("legacy worker was advertised as auto-approving")
+	}
+	for _, enabled := range []bool{false, true} {
+		server.config.AutoApproveRequests = !enabled
+		data, _ = json.Marshal(Status{PID: os.Getpid(), Running: true, Authenticated: true, AutoApproveRequests: &enabled})
+		if err := os.WriteFile(filepath.Join(dir, "runtime.json"), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if server.snapshot(context.Background()).AutoApproveRequests != enabled {
+			t.Fatal("dashboard advertised its own mode instead of the attached worker's")
+		}
 	}
 	// A pending login may still have a usable encrypted password. Preserve
 	// that fact and the local verification outcome without claiming online.

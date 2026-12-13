@@ -171,7 +171,15 @@
   <section class="top-grid overview-only">
     <article class="session-card" id="sessionCard">
       <div class="session-top">
-        <span class="status-badge" id="statusBadge"><i></i>正在读取</span>
+        <div class="session-badges">
+          <span class="status-badge" id="statusBadge"><i></i>正在读取</span>
+          <button type="button" class="status-badge store-region" id="storeRegion" hidden disabled>
+            <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+              <circle cx="10" cy="10" r="8"/><ellipse cx="10" cy="10" rx="3.5" ry="8"/><path d="M2 10h16"/>
+            </svg>
+            <span id="storeRegionLabel"></span>
+          </button>
+        </div>
         <span class="account-tag" id="accountTag" hidden></span>
       </div>
       <div class="session-body">

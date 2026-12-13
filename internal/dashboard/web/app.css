@@ -1175,6 +1175,13 @@ input[readonly] {
     var(--surface);
 }
 
+.session-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .status-badge {
   padding: 4px 10px;
   display: inline-flex;
@@ -1186,6 +1193,26 @@ input[readonly] {
   color: var(--muted);
   font-size: 11.5px;
   font-weight: 600;
+}
+
+.store-region {
+  font-family: inherit;
+  line-height: inherit;
+}
+
+.store-region.verified {
+  color: var(--blue-text);
+  background: var(--blue-soft);
+  border-color: var(--blue-border);
+}
+
+.store-region:enabled:hover {
+  border-color: var(--blue);
+  color: var(--blue);
+}
+
+.store-region:disabled {
+  opacity: 1;
 }
 
 .status-badge i {
@@ -1217,6 +1244,8 @@ input[readonly] {
 }
 
 .account-tag {
+  max-width: 100%;
+  overflow-wrap: anywhere;
   display: inline-flex;
   align-items: center;
   padding: 4px 10px;

@@ -134,6 +134,7 @@ func renewSessionMode(begin func() (maintainedLogin, error), accountID string, r
 }
 
 type runtimeStatus struct {
+	AutoApproveRequests     bool           `json:"auto_approve_requests"`
 	Build                   buildinfo.Info `json:"build"`
 	PasswordRemembered      bool           `json:"password_remembered"`
 	LocalVerification       string         `json:"local_verification,omitempty"`

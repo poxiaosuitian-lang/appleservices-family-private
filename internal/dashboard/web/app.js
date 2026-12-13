@@ -816,6 +816,28 @@ function renderSecurityQuestions(view, ready) {
   $('securityQuestionsFields').querySelectorAll('input').forEach(input => { input.disabled = busy || !ready; });
 }
 
+const storeRegionNames = new Intl.DisplayNames(['zh-CN'], { type: 'region', fallback: 'none' });
+const shortStoreRegions = { US: '美区', CN: '中国大陆', HK: '港区', TW: '台区', JP: '日区', GB: '英区', DE: '德区', KR: '韩区' };
+let checkingStoreFor = '';
+
+function renderStoreRegion(view, online, working) {
+  const button = $('storeRegion');
+  const store = view.itunes_store;
+  const checking = working || (checkingStoreFor !== '' && checkingStoreFor === view.selected);
+  const code = view.store_region_code;
+  const country = /^[A-Z]{2}$/.test(code || '') ? storeRegionNames.of(code) : '';
+  const label = country && (shortStoreRegions[code] || country);
+  button.hidden = !online || !view.selected;
+  button.disabled = button.hidden || busy || !view.control_ready || !!checking;
+  button.classList.toggle('verified', !!country && !checking);
+  $('storeRegionLabel').textContent = checking ? '检查中…' : label ||
+    (store?.phase === 'blocked' ? '检查失败' : store?.phase === 'missing' ? '地区未知' : '查地区');
+  const detail = checking ? '正在检查 Mac Store 地区' : country
+    ? `Mac Store · ${country}（${code}），点击重新检查` : '通过 Mac Store 检查地区';
+  button.title = detail;
+  button.setAttribute('aria-label', detail);
+}
+
 function render(view) {
   if (view === current && selectedAccount && view?.selected && view.selected !== selectedAccount) return;
   const restrictedLabel = restrictionLabel(view.status?.state);
@@ -862,11 +884,12 @@ function render(view) {
   $('primaryMailEnsure').hidden = mail?.phase === 'ready' || !!mail?.submitted;
   $('primaryMailEnsure').textContent = mail?.auto_create ? '继续检查并创建' : '检查并创建邮箱';
   const itunes = view.itunes_store, itunesReady = !!itunes?.onboarded || itunes?.phase === 'ready', itunesWorking = itunes?.phase === 'checking' && online && Date.now() - Date.parse(itunes?.updated_at || '') < 120000;
+  renderStoreRegion(view, online, itunesWorking);
   const itunesBadge = $('itunesStoreBadge');
   if (itunesBadge) {
-    itunesBadge.textContent = itunesReady ? '已开通' : itunesWorking ? '开通中…' : '未开通';
-    itunesBadge.classList.toggle('ready', itunesReady);
-    itunesBadge.classList.toggle('pending', !itunesReady && itunesWorking);
+    itunesBadge.textContent = itunesWorking ? '检查中…' : itunes?.phase === 'blocked' ? '检查失败' : itunesReady ? '已开通' : itunes?.phase === 'missing' ? '未开通' : '未检查';
+    itunesBadge.classList.toggle('ready', itunesReady && !itunesWorking && itunes?.phase !== 'blocked');
+    itunesBadge.classList.toggle('pending', itunesWorking);
   }
   if ($('itunesStoreCheck')) $('itunesStoreCheck').disabled = busy || !online || !view.control_ready || itunesWorking;
   if ($('itunesStoreOnboard')) {
@@ -1064,26 +1087,27 @@ function render(view) {
   renderDevices(view.devices);
 
   const pending = view.pending;
+  const manualApproval = status.running && status.auto_approve_requests === false;
   const anyPoolPending = (view.accounts || []).some(item => item.has_pending);
   $('requests').classList.toggle('has-pending', !!pending);
   const reqSymbol = $('requestContent')?.querySelector('.request-symbol');
   if (reqSymbol) reqSymbol.textContent = pending ? '!' : '✓';
   $('requestDot').hidden = !pending && !anyPoolPending;
   $('requestTag').textContent = pending
-    ? (pending.kind === 'unlock' ? '待解锁审批' : '待处理')
-    : (view.auto_approve_requests ? '自动审批已开启' : '等待请求');
+    ? (pending.kind === 'circle' ? '待配对' : pending.kind === 'unlock' ? '待解锁审批' : '待手动确认')
+    : (view.auto_approve_requests ? '自动审批已开启' : manualApproval ? '手动审批' : '等待请求');
   $('requestTag').classList.toggle('pending', !!pending);
   $('requestTag').classList.toggle('ready', !pending && !!view.auto_approve_requests);
   $('requestTitle').textContent = pending
     ? (pending.kind === 'unlock' ? '收到 Mac 解锁账户请求' : pending.kind === 'circle' ? '官方客户端配对验证' : '收到新的 Apple 登录请求')
-    : (view.auto_approve_requests ? '已开启自动审批' : '没有待处理的登录请求');
+    : '没有待处理的登录请求';
   $('requestText').textContent = pending
     ? (pending.kind === 'unlock'
       ? 'Apple 请求使用此虚拟 Mac 解锁你的 Apple 账户（iforgot.apple.com）。点击“允许解锁账户”后即可返回网页继续操作。'
       : pending.kind === 'circle'
         ? '允许后会显示配对码，请输入到发起验证的官方客户端。'
-        : '请确认这是你正在进行的登录。')
-    : (view.auto_approve_requests ? '收到 Apple 登录请求或 Mac 解锁请求时会自动批准，无需手动点击。' : '');
+        : (manualApproval ? '当前账号使用手动审批。' : '') + '请确认这是你正在进行的登录。')
+    : '';
   $('allowButton').textContent = pending?.kind === 'unlock'
     ? '允许解锁账户'
     : pending?.kind === 'circle'
@@ -1311,7 +1335,7 @@ async function action(name, extra = {}, options = {}) {
     if (options.autoKey) { autoRefreshState.delete(options.autoKey); clearAutoRefreshAttempt(options.autoKey); }
     if (result.code && (!result.account_id || result.account_id === actionAccount) && actionAccount === selectedAccount && actionPID === (current?.status?.pid || 0) && actionVerificationContext === verificationContext) showCode(result);
     else if (!options.silent && result.stage === 'device_identity_refresh_required') notice(result.message || '设备管理需要重新验证', true);
-    else if (!options.silent && result.message) notice(result.message);
+    else if (!options.silent && !options.regionOnly && result.message) notice(result.message);
     await poll({ fresh: true });
     return result;
   } catch (error) {
@@ -1341,7 +1365,18 @@ $('renewButton').addEventListener('click', () => action('validate-account'));
 $('storageButton').addEventListener('click', () => action('storage-info'));
 $('primaryMailCheck').addEventListener('click', () => action('mail-check'));
 $('primaryMailEnsure').addEventListener('click', () => action('mail-ensure'));
-$('itunesStoreCheck')?.addEventListener('click', () => action('itunes-check-us').finally(loadGlobalProxy));
+async function checkStoreRegion(event) {
+  if (busy || !selectedAccount || current?.selected !== selectedAccount || $('itunesStoreCheck').disabled) return;
+  checkingStoreFor = selectedAccount;
+  try {
+    await action('itunes-check-us', {}, { regionOnly: event.currentTarget === $('storeRegion') });
+  } finally {
+    checkingStoreFor = '';
+    if (current?.selected === selectedAccount) render(current);
+  }
+}
+$('storeRegion').addEventListener('click', checkStoreRegion);
+$('itunesStoreCheck').addEventListener('click', checkStoreRegion);
 $('itunesStoreOnboard')?.addEventListener('click', () => action('itunes-onboard-us').finally(loadGlobalProxy));
 $('appPasswordEnsure').addEventListener('click', () => {
   if (!$('appPasswordEnsure').disabled && current?.selected === selectedAccount) action('app-password-ensure');

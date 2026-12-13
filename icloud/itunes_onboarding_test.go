@@ -223,3 +223,26 @@ func TestCheckUSStoreOnboardingStatus(t *testing.T) {
 		t.Fatalf("expected missing on signupWizard page, got %+v err=%v", wizardInfo, err)
 	}
 }
+
+func TestStoreRegionFromAccountSummary(t *testing.T) {
+	for _, tt := range []struct{ row, code string }{
+		{"Country/Region: Germany <a>Edit</a>", "DE"},
+		{"Country or Region: United Kingdom", "GB"},
+		{"<table><tr><th>Country/Region</th><td>United States</td></tr></table>", "US"},
+		{"国家或地区：中国大陆", "CN"},
+		{"Country/Region: Japan", "JP"},
+		{"Country/Region: Hong Kong", "HK"},
+		{"Billing Address: United States", ""},
+		{"Country/Region: Unknown <a>Change to United States</a>", ""},
+		{"Country/Region: Germany Country/Region: United States", ""},
+		{"<script>Country/Region: United States</script>", ""},
+	} {
+		t.Run(tt.row, func(t *testing.T) {
+			summary := "<h1>Account Settings</h1> owner@example.test <div>" + tt.row + "</div><footer>United States</footer>"
+			info, err := parseUSAccountSummaryStatus([]byte(summary), "owner@example.test")
+			if err != nil || StoreRegionCode(info.CountryRegion) != tt.code || info.Ready {
+				t.Fatalf("expected region %q without complete billing, got %+v, %v", tt.code, info, err)
+			}
+		})
+	}
+}

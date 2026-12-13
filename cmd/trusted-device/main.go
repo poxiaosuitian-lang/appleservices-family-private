@@ -191,6 +191,7 @@ func run() (runErr error) {
 	passwordRemembered := storedPassword != ""
 	storedPassword = ""
 	status := initialRuntimeStatus(os.Getpid(), passwordRemembered)
+	status.AutoApproveRequests = *autoApprove && !*listenOnly
 	if err := status.save(*dir); err != nil {
 		return err
 	}
@@ -1299,7 +1300,7 @@ func run() (runErr error) {
 				return control.Result{Message: "请重新连接账号加载美区 iTunes 开通协议", Stage: "worker-upgrade-required"}
 			}
 			res := itunesOnboardingAction(actionCtx, *dir, appleID, commandNote, action == "itunes-check-us", onboarder, func() (string, error) { return generateCode(actionCtx) })
-			if res.OK && res.Stage == "itunes-onboard-completed" && status.State == "refresh_failed" {
+			if action == "itunes-onboard-us" && res.OK && res.Stage == "itunes-onboard-completed" && status.State == "refresh_failed" {
 				renew()
 			}
 			return res
@@ -2064,8 +2065,7 @@ func run() (runErr error) {
 				} else {
 					fmt.Fprintln(os.Stderr, "Auto-approval of Apple Account unlock request did not complete; kept pending for manual approval.")
 				}
-			}
-			if event.Command == aps.UnlockAccountCommand {
+			} else if event.Command == aps.UnlockAccountCommand {
 				if *background {
 					fmt.Fprintln(os.Stderr, "An AuthKit account-unlock request arrived for this account; awaiting explicit approval in dashboard.")
 				} else if *listenOnly {

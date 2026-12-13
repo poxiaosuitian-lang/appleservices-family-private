@@ -10,7 +10,10 @@ require (
 
 require github.com/coder/websocket v1.8.15
 
-require golang.org/x/net v0.59.0
+require (
+	golang.org/x/net v0.59.0
+	golang.org/x/text v0.42.0
+)
 
 require (
 	github.com/andybalholm/brotli v1.2.1 // indirect
@@ -27,6 +30,5 @@ require (
 	github.com/stangelandcl/ppmd v0.1.0 // indirect
 	github.com/ulikunitz/xz v0.5.15 // indirect
 	go4.org v0.0.0-20260112195520-a5071408f32f // indirect
-	golang.org/x/text v0.42.0 // indirect
 	howett.net/ranger v0.0.0-20171016084633-e2e137620847 // indirect
 )
