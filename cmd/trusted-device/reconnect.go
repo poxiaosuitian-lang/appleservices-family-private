@@ -66,10 +66,23 @@ func resumeWithReconnect[T startupLogin](ctx context.Context, resume, fresh func
 	reconnectErr := err
 	if reconnectErr == nil && deviceAuthenticationExpired(check.deviceErr) {
 		if !errors.Is(check.deviceErr, appleservices.ErrDeviceIdentityRefreshRequired) {
-			// Confirm a lone device refusal on the next regular check while
-			// keeping the independently verified iCloud session available.
-			gate.deviceRefused = true
-			return login, check, nil
+			if ctx.Err() != nil {
+				return zero, nil, ctx.Err()
+			}
+			// Confirm an isolated device-list 401 with one more read-only check
+			// before spending a saved-password login on startup.
+			devices, confirmErr := login.AccountDevices()
+			if confirmErr == nil {
+				check.devices, check.deviceErr = devices, nil
+				return login, check, nil
+			}
+			check.devices, check.deviceErr = nil, confirmErr
+			if accountTerminalState(confirmErr) != "" {
+				return zero, nil, confirmErr
+			}
+			if !deviceAuthenticationExpired(confirmErr) {
+				return login, check, nil
+			}
 		}
 		reconnectErr = errDeviceSessionExpired
 	}
@@ -77,8 +90,12 @@ func resumeWithReconnect[T startupLogin](ctx context.Context, resume, fresh func
 		if err != nil {
 			return zero, nil, err
 		}
+		if deviceAuthenticationExpired(check.deviceErr) {
+			gate.deviceRefused = true
+		}
 		return login, check, nil
 	}
+	gate.fallbackReason = renewalDiagnostic(reconnectErr)
 	candidate, freshErr := fresh()
 	if freshErr == nil {
 		if err != nil || !candidate.NeedsTwoFactor() {
@@ -86,6 +103,7 @@ func resumeWithReconnect[T startupLogin](ctx context.Context, resume, fresh func
 		}
 		// Keep the verified iCloud session online instead of stalling background
 		// startup on an interactive 2FA prompt; gate.blocked prevents retries.
+		gate.deviceRefused = true
 		return login, check, nil
 	}
 	// A successful iCloud check cannot override a restriction returned by
@@ -95,6 +113,7 @@ func resumeWithReconnect[T startupLogin](ctx context.Context, resume, fresh func
 	}
 	if transientLoginFailure(freshErr) {
 		gate.blocked = false
+		gate.deviceRefused = true
 	}
 	return login, check, nil
 }
