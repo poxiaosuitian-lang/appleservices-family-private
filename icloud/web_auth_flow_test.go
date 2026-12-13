@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Laky-64/appleservices/internal/srp"
 )
@@ -255,4 +256,137 @@ func TestWebAuthRetriesPreCredentialInitTransportDropAndNeverReplaysComplete(t *
 			t.Fatalf("/signin/complete was replayed on transport drop: %d attempts", completes)
 		}
 	})
+}
+
+func TestWebAuthPost2FARecoversFromIdleDropTrustAndSetupTransportDrops(t *testing.T) {
+	oldDelay := hmeEntitlementRetryDelay
+	hmeEntitlementRetryDelay = 5 * time.Millisecond
+	defer func() { hmeEntitlementRetryDelay = oldDelay }()
+
+	var trustCalls, accountLoginCalls, codePosts, listCalls, reserveCalls int
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/auth/authorize/signin":
+			w.Header().Set("scnt", "synthetic-context")
+			w.Write([]byte(`{}`))
+		case "/auth/federate":
+			w.Write([]byte(`{}`))
+		case "/auth/signin/init":
+			var req struct{ A string }
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			A, _ := base64.StdEncoding.DecodeString(req.A)
+			salt, B, _, _ := webServerProofs("s2k", new(big.Int).SetBytes(A))
+			json.NewEncoder(w).Encode(map[string]any{"iteration": 1000, "salt": base64.StdEncoding.EncodeToString(salt), "b": base64.StdEncoding.EncodeToString(B), "c": "synthetic-challenge", "protocol": "s2k"})
+		case "/auth/signin/complete":
+			w.WriteHeader(http.StatusConflict)
+			w.Write([]byte(`{"authType":"hsa2"}`))
+		case "/auth/verify/trusteddevice/securitycode":
+			if r.Method == http.MethodPut {
+				w.WriteHeader(http.StatusAccepted)
+				w.Write([]byte(`{}`))
+				return
+			}
+			codePosts++
+			w.Header().Set("X-Apple-Session-Token", "synthetic-session-token")
+			w.Header().Set("X-Apple-ID-Account-Country", "USA")
+			w.Write([]byte(`{"valid":true}`))
+		case "/auth/2sv/trust":
+			trustCalls++
+			if trustCalls == 1 {
+				if hj, ok := w.(http.Hijacker); ok {
+					if conn, _, err := hj.Hijack(); err == nil {
+						conn.Close()
+						return
+					}
+				}
+				t.Fatal("hijack unavailable")
+			}
+			w.Header().Set("X-Apple-TwoSV-Trust-Token", "synthetic-trust-token")
+			w.WriteHeader(http.StatusNoContent)
+		case "/setup/accountLogin":
+			accountLoginCalls++
+			if accountLoginCalls == 1 {
+				if hj, ok := w.(http.Hijacker); ok {
+					if conn, _, err := hj.Hijack(); err == nil {
+						conn.Close()
+						return
+					}
+				}
+				t.Fatal("hijack unavailable")
+			}
+			http.SetCookie(w, &http.Cookie{Name: "X-APPLE-WEBAUTH-TOKEN", Value: "web-token", Path: "/"})
+			http.SetCookie(w, &http.Cookie{Name: "X-APPLE-WEBAUTH-USER", Value: "web-user", Path: "/"})
+			if accountLoginCalls == 2 {
+				// Simulate brief family-entitlement propagation lag on first response.
+				json.NewEncoder(w).Encode(map[string]any{
+					"dsInfo":      map[string]any{"dsid": "123", "languageCode": "en-us"},
+					"webservices": map[string]any{},
+				})
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{
+				"dsInfo":      map[string]any{"dsid": "123", "languageCode": "en-us"},
+				"webservices": map[string]any{"premiummailsettings": map[string]any{"url": server.URL}},
+			})
+		case "/v2/hme/list":
+			listCalls++
+			if listCalls == 1 {
+				if hj, ok := w.(http.Hijacker); ok {
+					if conn, _, err := hj.Hijack(); err == nil {
+						conn.Close()
+						return
+					}
+				}
+				t.Fatal("hijack unavailable")
+			}
+			json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"result": map[string]any{
+					"forwardToEmails": []string{"owner@icloud.com"},
+					"hmeEmails":       []any{},
+				},
+			})
+		case "/v1/hme/reserve":
+			reserveCalls++
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					conn.Close()
+					return
+				}
+			}
+			t.Fatal("hijack unavailable")
+		default:
+			http.Error(w, "", 404)
+		}
+	}))
+	defer server.Close()
+
+	client := &HideMyEmailClient{
+		appleID:     "owner@example.test",
+		authBase:    server.URL + "/auth",
+		setupBase:   server.URL + "/setup",
+		sessionPath: filepath.Join(t.TempDir(), "hme-session.json"),
+	}
+	err := client.Authenticate(context.Background(), "synthetic-password", func(context.Context) (string, error) {
+		// Simulate server/proxy closing the idle connection while waiting for the next TOTP window.
+		server.CloseClientConnections()
+		return "123456", nil
+	})
+	if err != nil {
+		t.Fatalf("Authenticate() failed to recover from post-2FA drops: %v", err)
+	}
+	if codePosts != 1 || trustCalls != 2 || accountLoginCalls != 3 {
+		t.Fatalf("unexpected call counts: codePosts=%d trustCalls=%d accountLoginCalls=%d", codePosts, trustCalls, accountLoginCalls)
+	}
+	// Replace jar/http with server-compatible cookie jar only if needed (resetHTTP already set cookies).
+	info, err := client.List(context.Background())
+	if err != nil || info == nil || len(info.ForwardToEmails) != 1 || listCalls != 2 {
+		t.Fatalf("List() did not recover from single GET transport drop: info=%#v err=%v calls=%d", info, err, listCalls)
+	}
+	// Mutating POST must never be retried on a transport drop.
+	if err := client.Reserve(context.Background(), "alias@icloud.com", "shop", ""); err == nil || reserveCalls != 1 || strings.Contains(err.Error(), server.URL) {
+		t.Fatalf("Reserve() replayed POST or leaked URL: err=%v calls=%d", err, reserveCalls)
+	}
 }

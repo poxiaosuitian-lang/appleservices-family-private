@@ -360,6 +360,9 @@ func (c *AppleAccountClient) Authenticate(ctx context.Context, password string, 
 		if codeErr != nil || len(strings.TrimSpace(code)) != 6 {
 			return errors.New("local trusted-device code generation failed")
 		}
+		// Waiting for a fresh 30-second TOTP window can outlive a rotating
+		// proxy's keep-alive tunnel; dial a fresh connection for the code POST.
+		closeIdleHTTPConnections(c.http)
 		verifyBody, _ := json.Marshal(map[string]any{"securityCode": map[string]string{"code": strings.TrimSpace(code)}})
 		c.lastStage = "trusted-code"
 		response, verifyData, err := c.authRequest(ctx, state, http.MethodPost, authBase+"/verify/trusteddevice/securitycode", verifyBody, c.authHeaders(state))
@@ -374,9 +377,12 @@ func (c *AppleAccountClient) Authenticate(ctx context.Context, password string, 
 		return errors.New("Apple Account credentials were rejected")
 	}
 	c.lastStage = "trust-session"
-	response, _, err = c.authRequest(ctx, state, http.MethodGet, authBase+"/2sv/trust", nil, c.authHeaders(state))
-	if err != nil || response.StatusCode < 200 || response.StatusCode >= 300 {
-		return errors.New("Apple Account web session trust failed")
+	response, _, err = c.preAuthRequest(ctx, state, http.MethodGet, authBase+"/2sv/trust", nil, c.authHeaders(state))
+	if err != nil {
+		return fmt.Errorf("Apple Account web session trust failed (%s)", netdiag.Kind(err))
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return fmt.Errorf("Apple Account web session trust failed (HTTP %d)", response.StatusCode)
 	}
 	// The normal password/2FA portal flow establishes its session directly and
 	// returns no OAuth grant code. Only the native App SSO takeover branch emits

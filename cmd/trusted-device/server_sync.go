@@ -3,8 +3,11 @@ package main
 import (
 	"context"
 	"errors"
+	"net/url"
+	"strings"
 
 	"github.com/Laky-64/appleservices/icloud"
+	"github.com/Laky-64/appleservices/internal/netdiag"
 )
 
 type syncHMEClient interface {
@@ -58,4 +61,35 @@ func serverSyncMailbox(info *icloud.HideMyEmailInfo) (string, error) {
 		}
 	}
 	return mailbox, nil
+}
+
+// syncHMESessionSafeDetail returns a bounded, credential- and URL-free summary
+// of an HME web-session error for user feedback and daemon diagnostics.
+func syncHMESessionSafeDetail(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.Canceled) {
+		return "操作已取消"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "请求超时（timeout）"
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return "网络连接中断（" + netdiag.Kind(err) + "）"
+	}
+	text := strings.TrimSpace(err.Error())
+	if text == "" || strings.Contains(strings.ToLower(text), "http://") || strings.Contains(strings.ToLower(text), "https://") {
+		return "网络连接异常（" + netdiag.Kind(err) + "）"
+	}
+	return text
+}
+
+func syncHMESessionFailureMessage(err error) string {
+	detail := syncHMESessionSafeDetail(err)
+	if detail == "" {
+		return "iCloud 网页会话未通过核验，请重试"
+	}
+	return "iCloud 网页会话未通过核验：" + detail
 }

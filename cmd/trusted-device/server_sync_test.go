@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
+	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/Laky-64/appleservices/icloud"
@@ -115,5 +118,21 @@ func TestSyncWebSessionAcceptsPendingWebTermsAutomatically(t *testing.T) {
 	}
 	if client.auths != 1 || client.pendingCalls != 1 || client.authRepairs != 1 || client.lists != 2 {
 		t.Fatalf("unexpected call counts: auths=%d pending=%d authRepairs=%d lists=%d", client.auths, client.pendingCalls, client.authRepairs, client.lists)
+	}
+}
+
+func TestSyncHMESessionFailureMessageRedactsURLsAndPreservesSafeReason(t *testing.T) {
+	urlErr := &url.Error{Op: "Post", URL: "https://idmsa.apple.com/appleauth/auth/signin/complete", Err: io.EOF}
+	msg := syncHMESessionFailureMessage(urlErr)
+	if strings.Contains(msg, "idmsa.apple.com") || !strings.Contains(msg, "eof") {
+		t.Fatalf("URL error leaked host or omitted safe kind: %q", msg)
+	}
+	safe := syncHMESessionFailureMessage(errors.New("Apple web session trust failed (HTTP 503)"))
+	if !strings.Contains(safe, "HTTP 503") {
+		t.Fatalf("safe diagnostic dropped: %q", safe)
+	}
+	timeout := syncHMESessionFailureMessage(context.DeadlineExceeded)
+	if !strings.Contains(timeout, "超时") {
+		t.Fatalf("unexpected timeout message: %q", timeout)
 	}
 }

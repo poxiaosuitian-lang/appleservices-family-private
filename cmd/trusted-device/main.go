@@ -850,11 +850,12 @@ func run() (runErr error) {
 			queryCtx, done := context.WithTimeout(actionCtx, 170*time.Second)
 			defer done()
 			if _, err := loadSyncHME(queryCtx); err != nil {
+				writeRuntimeDiagnostic(os.Stderr, time.Now(), "Web recovery session failed: "+syncHMESessionSafeDetail(err))
 				stage := "web-recovery-failed"
 				if errors.Is(err, icloud.ErrHMEAuthenticationRequired) || errors.Is(err, icloud.ErrHMEWebRepairRequired) || errors.Is(err, icloud.ErrHMEVerificationRequired) {
 					stage = "web-verification-required"
 				}
-				return control.Result{Stage: stage, Message: "本机 iCloud 网页会话尚未通过验证，请重新连接账号后重试"}
+				return control.Result{Stage: stage, Message: "本机 iCloud 网页会话尚未通过验证：" + syncHMESessionSafeDetail(err)}
 			}
 			cookies, host, err := hmeClient.ExportServerCookies()
 			if err != nil {
@@ -902,7 +903,8 @@ func run() (runErr error) {
 			defer done()
 			info, err := loadSyncHME(queryCtx)
 			if err != nil {
-				return control.Result{Message: "iCloud 网页会话未通过核验，请重新连接账号后重试", Stage: "hme-server-sync"}
+				writeRuntimeDiagnostic(os.Stderr, time.Now(), "Server sync web session failed: "+syncHMESessionSafeDetail(err))
+				return control.Result{Message: syncHMESessionFailureMessage(err), Stage: "hme-server-sync"}
 			}
 			if target := ownICloudForwardTarget(info); target != "" && len(info.Aliases) > 0 && !hmeForwardMatches(info, target) {
 				if updated, fwdErr := ensureHMEICloudForward(queryCtx, *dir, appleID, hmeClient, info); fwdErr == nil && updated != nil {
