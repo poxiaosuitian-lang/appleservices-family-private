@@ -354,15 +354,54 @@ func TestIsolatedDeviceRefusalRecoversWithoutPassword(t *testing.T) {
 	if err != nil || got != session || checked == nil || checked.quota == nil || checked.deviceErr != nil || len(checked.devices) != 1 || session.listCalls != 2 || gate.deviceRefused || gate.blocked {
 		t.Fatal("startup did not confirm and recover from isolated device refusal without password")
 	}
-	begin := func() (maintainedLogin, error) { return &session.quotaCheckedLogin, nil }
-	fresh := func() (maintainedLogin, error) { t.Fatal("nonconsecutive refusals triggered a login"); return nil, nil }
-	for _, failure := range []error{nil, &gsa.DeviceRequestError{HTTPStatus: 401}, nil} {
-		session.listErr = failure
-		_, _, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, renewNormally, "fixture", &gate)
-		if (failure != nil) != errors.Is(err, errDeviceSessionExpired) || gate.deviceRefused != (failure != nil) {
-			t.Fatal("device refusal survived successful verification")
+	renewalSession := &sequenceDeviceLogin{
+		quotaCheckedLogin: quotaCheckedLogin{fakeMaintainedLogin: fakeMaintainedLogin{account: "owner"}},
+		listErrs:          []error{nil, &gsa.DeviceRequestError{HTTPStatus: 401}, nil},
+	}
+	begin := func() (maintainedLogin, error) { return renewalSession, nil }
+	fresh := func() (maintainedLogin, error) { t.Fatal("isolated renewal refusal triggered a login"); return nil, nil }
+	for range 2 {
+		gotLogin, devices, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, renewNormally, "fixture", &gate)
+		if err != nil || gotLogin != renewalSession || len(devices) != 1 || gate.deviceRefused || gate.blocked {
+			t.Fatalf("isolated renewal refusal did not recover without password: err=%v devs=%d gate=%+v", err, len(devices), gate)
 		}
 	}
+	if renewalSession.listCalls != 3 {
+		t.Fatalf("expected 1 normal read + 2 reads for isolated refusal confirmation, got %d", renewalSession.listCalls)
+	}
+}
+
+func TestRenewalConfirmFailureHandlesTransportAndRestrictionWithoutPassword(t *testing.T) {
+	t.Run("transient-confirm-failure-skips-password-login", func(t *testing.T) {
+		session := &sequenceDeviceLogin{
+			quotaCheckedLogin: quotaCheckedLogin{fakeMaintainedLogin: fakeMaintainedLogin{account: "owner"}},
+			listErrs:          []error{&gsa.DeviceRequestError{HTTPStatus: 401}, &gsa.DeviceRequestError{Transport: true}},
+		}
+		var gate reconnectGate
+		_, _, err := renewWithReconnect(
+			func() (maintainedLogin, error) { return session, nil },
+			func() (maintainedLogin, error) { t.Fatal("unconfirmed refusal triggered login"); return nil, nil },
+			"owner", appleservices.DeviceRegistration{}, renewNormally, "fixture", &gate)
+		if !transientLoginFailure(err) || session.listCalls != 2 || gate.blocked || gate.deviceRefused {
+			t.Fatalf("transient renewal confirmation did not preserve safe state: err=%v calls=%d gate=%+v", err, session.listCalls, gate)
+		}
+	})
+
+	t.Run("restricted-confirm-response-stops-without-password-login", func(t *testing.T) {
+		restricted := &gsa.DeviceRequestError{HTTPStatus: 401, Code: -20755}
+		session := &sequenceDeviceLogin{
+			quotaCheckedLogin: quotaCheckedLogin{fakeMaintainedLogin: fakeMaintainedLogin{account: "owner"}},
+			listErrs:          []error{&gsa.DeviceRequestError{HTTPStatus: 401}, restricted},
+		}
+		var gate reconnectGate
+		_, _, err := renewWithReconnect(
+			func() (maintainedLogin, error) { return session, nil },
+			func() (maintainedLogin, error) { t.Fatal("restricted account triggered login"); return nil, nil },
+			"owner", appleservices.DeviceRegistration{}, renewNormally, "fixture", &gate)
+		if !errors.Is(err, restricted) || accountTerminalState(err) != "account_inactive" || session.listCalls != 2 {
+			t.Fatalf("restricted confirmation was not surfaced terminally: err=%v calls=%d", err, session.listCalls)
+		}
+	})
 }
 
 func TestDefaultQuotaRefusalDoesNotAuthorizePasswordLogin(t *testing.T) {
@@ -408,12 +447,8 @@ func TestDeviceExpirationAutomaticallyVerifiesBeforeAdoptingRenewal(t *testing.T
 			}
 			gate := reconnectGate{}
 			got, devices, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, renewNormally, "fixture", &gate)
-			if !errors.Is(err, errDeviceSessionExpired) || got != old || passwordLogins != 0 || generated != 0 {
-				t.Fatal("single device refusal caused an immediate login")
-			}
-			got, devices, err = renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, renewNormally, "fixture", &gate)
-			if passwordLogins != 1 || generated != 1 {
-				t.Fatal("expired device identity did not trigger automatic verification")
+			if old.listCalls != 2 || passwordLogins != 1 || generated != 1 {
+				t.Fatalf("expired device identity did not confirm and trigger automatic verification: listCalls=%d logins=%d codes=%d", old.listCalls, passwordLogins, generated)
 			}
 			if rejected {
 				if !errors.Is(err, errVerificationRequired) || got != nil || candidate.saved != 0 {

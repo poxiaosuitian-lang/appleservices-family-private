@@ -130,9 +130,25 @@ func renewWithReconnect(begin, fresh func() (maintainedLogin, error), accountID 
 	gate.fallbackReason = ""
 	login, devices, err := renewSessionMode(begin, accountID, registration, mode == adoptVerifiedLogin)
 	// A single device-list 401 can coexist with a working iCloud session.
-	// A push check can record it, but only regular renewal can act on it.
+	// A push check only records it; regular renewal confirms it immediately
+	// with one read-only check so an expired GsIdmsToken does not leave the
+	// account stuck in device verification for an entire 2-hour cycle.
 	previousRefusal := gate.deviceRefused
 	gate.deviceRefused = errors.Is(err, errDeviceSessionExpired)
+	if mode == renewNormally && gate.deviceRefused && !previousRefusal && login != nil {
+		confirmDevices, confirmErr := login.AccountDevices()
+		if confirmErr == nil {
+			devices, err = confirmDevices, nil
+			gate.deviceRefused = false
+		} else if accountTerminalState(confirmErr) != "" {
+			return nil, nil, confirmErr
+		} else if deviceAuthenticationExpired(confirmErr) {
+			previousRefusal = true
+		} else {
+			gate.deviceRefused = false
+			return nil, nil, confirmErr
+		}
+	}
 	if mode == renewNormally && (!gate.deviceRefused || previousRefusal) && gate.allow(err, password) {
 		gate.fallbackReason = renewalDiagnostic(err)
 		gate.recovering = true
