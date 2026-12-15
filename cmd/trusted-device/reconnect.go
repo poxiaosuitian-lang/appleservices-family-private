@@ -131,6 +131,44 @@ const (
 	adoptVerifiedLogin
 )
 
+var postRegisterReadbackDelays = []time.Duration{2 * time.Second, 4 * time.Second, 6 * time.Second}
+
+func adoptFreshRenewal(candidate maintainedLogin, accountID string, registration appleservices.DeviceRegistration) (maintainedLogin, []appleservices.AccountDevice, error) {
+	if candidate == nil {
+		return nil, nil, errors.New("session renewal returned nil login")
+	}
+	if candidate.NeedsTwoFactor() {
+		return nil, nil, errVerificationRequired
+	}
+	client, err := candidate.Client()
+	if err != nil {
+		return nil, nil, err
+	}
+	if client == nil || client.ADSID != accountID {
+		return nil, nil, errors.New("session renewal returned a different account")
+	}
+	if err := candidate.RegisterDevice(registration); err != nil {
+		return nil, nil, err
+	}
+	devices, err := candidate.AccountDevices()
+	for _, wait := range postRegisterReadbackDelays {
+		if !deviceAuthenticationExpired(err) {
+			break
+		}
+		if wait > 0 {
+			time.Sleep(wait)
+		}
+		devices, err = candidate.AccountDevices()
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := candidate.SaveSession(); err != nil {
+		return nil, nil, err
+	}
+	return candidate, devices, nil
+}
+
 func renewWithReconnect(begin, fresh func() (maintainedLogin, error), accountID string, registration appleservices.DeviceRegistration, mode renewalMode, password string, gate *reconnectGate) (maintainedLogin, []appleservices.AccountDevice, error) {
 	gate.fallbackReason = ""
 	login, devices, err := renewSessionMode(begin, accountID, registration, mode == adoptVerifiedLogin)
@@ -164,7 +202,7 @@ func renewWithReconnect(begin, fresh func() (maintainedLogin, error), accountID 
 			gate.blocked = !transientLoginFailure(loginErr)
 			err = loginErr
 		} else {
-			login, devices, err = renewSession(func() (maintainedLogin, error) { return candidate, nil }, accountID, registration)
+			login, devices, err = adoptFreshRenewal(candidate, accountID, registration)
 		}
 	}
 	if err == nil {
@@ -219,20 +257,38 @@ func accountDirectorySlot(dir string) (int, bool) {
 	return slot, true
 }
 
-// postPushRecoveryDelay spreads post-outage session recovery across workers
-// whose APS connections reconnect simultaneously when the network returns, so
-// multiple accounts do not trigger GSA password logins in the same second.
+// postPushRecoveryDelay assigns each account a non-overlapping wall-clock
+// recovery window (12 slots x 30s = 6m cycle) so workers whose APS connections
+// restore at different times after an outage still never run GSA password
+// logins in the same window.
 func postPushRecoveryDelay(dir, accountID string) time.Duration {
+	return postPushRecoveryDelayAt(time.Now(), dir, accountID)
+}
+
+func postPushRecoveryDelayAt(now time.Time, dir, accountID string) time.Duration {
+	const cycleSec int64 = 360 // 12 x 30s slots
+	const slotSec int64 = 30
 	seed := accountID
 	if seed == "" {
 		seed = filepath.Base(filepath.Clean(dir))
 	}
 	sum := sha256.Sum256([]byte("post-push-recovery\x00" + seed))
-	jitter := time.Duration(binary.BigEndian.Uint64(sum[:8])%10) * time.Second
+	jitterSec := int64(binary.BigEndian.Uint64(sum[:8]) % 10)
+	var targetSec int64
 	if slot, ok := accountDirectorySlot(dir); ok {
-		return 5*time.Second + time.Duration((slot-1)%12)*20*time.Second + jitter
+		targetSec = int64((slot-1)%12)*slotSec + jitterSec
+	} else {
+		targetSec = int64(binary.BigEndian.Uint64(sum[8:16]) % uint64(cycleSec))
 	}
-	return 5*time.Second + time.Duration(binary.BigEndian.Uint64(sum[8:16])%120)*time.Second
+	nowSec := now.Unix() % cycleSec
+	if nowSec < 0 {
+		nowSec += cycleSec
+	}
+	waitSec := (targetSec - nowSec + cycleSec) % cycleSec
+	if waitSec < 5 {
+		waitSec += cycleSec
+	}
+	return time.Duration(waitSec) * time.Second
 }
 
 func shouldFinishInterruptedRenewal(resultOK bool, resultStage, statusState string, verificationRequired, blocked bool, password string) bool {
@@ -245,9 +301,19 @@ func shouldFinishInterruptedRenewal(resultOK bool, resultStage, statusState stri
 	return !resultOK && statusState == "reconnect_required"
 }
 
+// Apple GSA ec=-22406 is a transient server/rate-limit error rather than a
+// bad password or account restriction.
+func isTransientGSARateLimit(err error) bool {
+	var auth *gsa.AuthenticationError
+	return errors.As(err, &auth) && auth.Code == -22406
+}
+
 func transientLoginFailure(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, errVerificationRequired) {
 		return false
+	}
+	if isTransientGSARateLimit(err) {
+		return true
 	}
 	if status := loginHTTPStatus(err); status != 0 {
 		return status/100 == 5
@@ -344,6 +410,20 @@ func (r *renewalRetry) schedulePostPush(delay time.Duration) bool {
 }
 
 func (r *renewalRetry) afterFailure(err error) {
+	if isTransientGSARateLimit(err) {
+		// Give GSA rate limiting a single calm 2-minute cooldown rather than
+		// rapid 30s retries or push-triggered immediate replays.
+		r.interrupted = false
+		if r.timer != nil {
+			r.timer.Stop()
+			r.timer = nil
+		}
+		if r.delay < 2*time.Minute {
+			r.delay = 2 * time.Minute
+			r.timer = time.NewTimer(r.delay)
+		}
+		return
+	}
 	if transientLoginFailure(err) {
 		r.interrupted = interruptedTransport(err)
 		r.schedule()

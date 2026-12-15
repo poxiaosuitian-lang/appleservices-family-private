@@ -139,7 +139,7 @@ func TestTransientLoginFailureClassification(t *testing.T) {
 		{nil, false}, {context.Canceled, false}, {context.DeadlineExceeded, true}, {io.EOF, true},
 		{&icloud.StorageError{Stage: "transport"}, true}, {&icloud.StorageError{Stage: "settings-transport"}, true},
 		{&icloud.StorageError{Stage: "authentication"}, false}, {&icloud.StorageError{HTTPStatus: 403}, false},
-		{&gsa.AuthenticationError{HTTPStatus: 503}, true}, {&gsa.AuthenticationError{Code: -20101}, false},
+		{&gsa.AuthenticationError{HTTPStatus: 503}, true}, {&gsa.AuthenticationError{Code: -22406}, true}, {&gsa.AuthenticationError{Code: -20101}, false},
 		{&gsa.DeviceRequestError{HTTPStatus: 429}, false}, {&gsa.DeviceRequestError{Transport: true}, true},
 		{&icloud.DelegateError{Transport: true}, true}, {errVerificationRequired, false},
 		{errors.New("different account"), false},
@@ -700,26 +700,44 @@ func TestFirstRenewalDelayStaggersNumberedAccountsWithoutOverlap(t *testing.T) {
 }
 
 func TestPostPushRecoveryStaggersAndAllowsFinishingInterruptedRenewal(t *testing.T) {
-	dirs := []string{
-		"state/accounts/01-account", "state/accounts/05-account",
-		"state/accounts/06-account", "state/accounts/09-account",
+	// Even when workers restore APS at staggered wall-clock times (like 04 at
+	// 09:41:05Z and 01 at 09:42:06Z), wall-clock slotting keeps all scheduled
+	// recovery times at least 20s apart so GSA logins never collide.
+	baseTime := time.Date(2026, 12, 15, 9, 41, 0, 0, time.UTC)
+	entries := []struct {
+		dir       string
+		adsid     string
+		restoreAt time.Time
+	}{
+		{"state/accounts/01-account", "adsid-1", baseTime.Add(66 * time.Second)},
+		{"state/accounts/02-account", "adsid-2", baseTime.Add(0 * time.Second)},
+		{"state/accounts/03-account", "adsid-3", baseTime.Add(13 * time.Second)},
+		{"state/accounts/04-account", "adsid-4", baseTime.Add(5 * time.Second)},
+		{"state/accounts/05-account", "adsid-5", baseTime.Add(12 * time.Second)},
+		{"state/accounts/06-account", "adsid-6", baseTime.Add(2 * time.Second)},
+		{"state/accounts/09-account", "adsid-9", baseTime.Add(3 * time.Second)},
 	}
-	delays := make([]time.Duration, len(dirs))
-	for i, dir := range dirs {
-		d := postPushRecoveryDelay(dir, fmt.Sprintf("adsid-%d", i+1))
-		if d < 5*time.Second || d > 4*time.Minute {
-			t.Fatalf("postPushRecoveryDelay(%s) = %v out of bounds", dir, d)
+	fireTimes := make([]time.Time, len(entries))
+	for i, e := range entries {
+		d := postPushRecoveryDelayAt(e.restoreAt, e.dir, e.adsid)
+		if d < 5*time.Second || d > 6*time.Minute+5*time.Second {
+			t.Fatalf("postPushRecoveryDelayAt(%s) = %v out of bounds", e.dir, d)
 		}
-		delays[i] = d
+		fireTimes[i] = e.restoreAt.Add(d)
 	}
-	for i := range delays {
-		for j := i + 1; j < len(delays); j++ {
-			diff := delays[i] - delays[j]
+	for i := range fireTimes {
+		for j := i + 1; j < len(fireTimes); j++ {
+			diff := fireTimes[i].Sub(fireTimes[j])
 			if diff < 0 {
 				diff = -diff
 			}
-			if diff < 10*time.Second {
-				t.Fatalf("post-push delays too close: %s=%v %s=%v", dirs[i], delays[i], dirs[j], delays[j])
+			// Modulo 360s cycle separation must also stay >= 20s.
+			modDiff := diff % (360 * time.Second)
+			if modDiff > 180*time.Second {
+				modDiff = 360*time.Second - modDiff
+			}
+			if modDiff < 20*time.Second {
+				t.Fatalf("post-push fire times too close: %s=%v %s=%v (modDiff=%v)", entries[i].dir, fireTimes[i], entries[j].dir, fireTimes[j], modDiff)
 			}
 		}
 	}
@@ -775,4 +793,96 @@ func TestPostPushRecoveryStaggersAndAllowsFinishingInterruptedRenewal(t *testing
 			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
 		}
 	}
+}
+
+func TestTransientGSARateLimitAllowsCalmRetryWithoutPermanentBlock(t *testing.T) {
+	rateErr := &gsa.AuthenticationError{Code: -22406}
+	var gate reconnectGate
+	var retry renewalRetry
+	defer retry.stop()
+
+	begin := func() (maintainedLogin, error) {
+		return &fakeMaintainedLogin{account: "owner", listErr: &gsa.DeviceRequestError{HTTPStatus: 401}}, nil
+	}
+	calls := 0
+	fresh := func() (maintainedLogin, error) {
+		calls++
+		if calls == 1 {
+			return nil, rateErr
+		}
+		return &fakeMaintainedLogin{account: "owner"}, nil
+	}
+
+	_, _, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, renewNormally, "fixture", &gate)
+	if !errors.Is(err, rateErr) || gate.blocked {
+		t.Fatalf("GSA -22406 permanently blocked reconnectGate: err=%v blocked=%v", err, gate.blocked)
+	}
+	retry.afterFailure(err)
+	if retry.channel() == nil || retry.delay != 2*time.Minute || retry.onPushRestored() {
+		t.Fatalf("GSA -22406 did not schedule a single calm 2m retry: delay=%v chan=%v", retry.delay, retry.channel())
+	}
+	// A second consecutive -22406 stops short retries instead of looping.
+	retry.afterFailure(rateErr)
+	if retry.channel() != nil {
+		t.Fatal("consecutive GSA -22406 kept scheduling short retries")
+	}
+
+	// Next renewal recovers cleanly once Apple cools down.
+	got, devices, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, renewNormally, "fixture", &gate)
+	if err != nil || got == nil || len(devices) != 1 || gate.blocked || calls != 2 {
+		t.Fatalf("did not recover after GSA -22406 cooldown: err=%v devs=%d blocked=%v calls=%d", err, len(devices), gate.blocked, calls)
+	}
+}
+
+func TestFreshRenewalRetriesPostRegistrationDevice401WithoutReplayingLogin(t *testing.T) {
+	savedDelays := postRegisterReadbackDelays
+	postRegisterReadbackDelays = []time.Duration{0, 0, 0}
+	defer func() { postRegisterReadbackDelays = savedDelays }()
+
+	t.Run("recovers-after-transient-401-propagation-lag", func(t *testing.T) {
+		var gate reconnectGate
+		begin := func() (maintainedLogin, error) {
+			return &fakeMaintainedLogin{account: "owner", listErr: &gsa.DeviceRequestError{HTTPStatus: 401}}, nil
+		}
+		candidate := &sequenceDeviceLogin{
+			quotaCheckedLogin: quotaCheckedLogin{fakeMaintainedLogin: fakeMaintainedLogin{account: "owner"}},
+			listErrs: []error{
+				&gsa.DeviceRequestError{HTTPStatus: 401},
+				&gsa.DeviceRequestError{HTTPStatus: 401},
+				nil,
+			},
+		}
+		freshCalls := 0
+		fresh := func() (maintainedLogin, error) {
+			freshCalls++
+			return candidate, nil
+		}
+		got, devices, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, renewNormally, "fixture", &gate)
+		if err != nil || got != candidate || len(devices) != 1 || freshCalls != 1 || candidate.registered != 1 || candidate.saved != 1 || candidate.listCalls != 3 || gate.blocked {
+			t.Fatalf("post-registration 401 lag did not recover cleanly: err=%v devs=%d fresh=%d reg=%d saved=%d lists=%d blocked=%v",
+				err, len(devices), freshCalls, candidate.registered, candidate.saved, candidate.listCalls, gate.blocked)
+		}
+	})
+
+	t.Run("stops-on-terminal-restriction-without-retrying", func(t *testing.T) {
+		var gate reconnectGate
+		begin := func() (maintainedLogin, error) {
+			return &fakeMaintainedLogin{account: "owner", listErr: &gsa.DeviceRequestError{HTTPStatus: 401}}, nil
+		}
+		restricted := &gsa.DeviceRequestError{HTTPStatus: 401, Code: -20755}
+		candidate := &sequenceDeviceLogin{
+			quotaCheckedLogin: quotaCheckedLogin{fakeMaintainedLogin: fakeMaintainedLogin{account: "owner"}},
+			listErrs:          []error{restricted},
+		}
+		freshCalls := 0
+		fresh := func() (maintainedLogin, error) {
+			freshCalls++
+			return candidate, nil
+		}
+		_, _, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, renewNormally, "fixture", &gate)
+		if !errors.Is(err, restricted) || freshCalls != 1 || candidate.registered != 1 || candidate.saved != 0 || candidate.listCalls != 1 || !gate.blocked {
+			t.Fatalf("terminal restriction on fresh readback was retried or saved: err=%v fresh=%d reg=%d saved=%d lists=%d blocked=%v",
+				err, freshCalls, candidate.registered, candidate.saved, candidate.listCalls, gate.blocked)
+		}
+	})
 }
