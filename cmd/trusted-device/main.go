@@ -649,8 +649,10 @@ func run() (runErr error) {
 			}
 		}()
 	}
-	refresh := time.NewTicker(*refreshEvery)
+	firstRefreshDelay := firstRenewalDelay(*refreshEvery, *dir, accountID)
+	refresh := time.NewTicker(firstRefreshDelay)
 	defer refresh.Stop()
+	refreshStaggered := firstRefreshDelay != *refreshEvery
 	var renewalRecovery renewalRetry
 	defer renewalRecovery.stop()
 	var renewalPending *appleservices.Login
@@ -1953,10 +1955,19 @@ func run() (runErr error) {
 			command.Reply <- result
 		case <-renewalRecovery.channel():
 			result := renewSessionFor(checkSessionOnly)
-			if result.OK {
+			if result.OK && result.Stage == "device_identity_refresh_required" {
+				// Network recovered after an interrupted regular renewal and the
+				// device token is expired; finish the regular renewal once.
+				result = renew()
+			}
+			if result.OK && result.Stage == "" {
 				writeRuntimeDiagnostic(os.Stderr, time.Now(), "Session restored after a temporary connection failure.")
 			}
 		case <-refresh.C:
+			if refreshStaggered {
+				refresh.Reset(*refreshEvery)
+				refreshStaggered = false
+			}
 			renewalRecovery.stop()
 			result := renew()
 			if result.Stage == "device_identity_refresh_required" {

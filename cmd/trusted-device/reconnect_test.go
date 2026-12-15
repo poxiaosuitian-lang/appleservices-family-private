@@ -660,3 +660,41 @@ func TestWorkerShutdownPreservesRestrictionAndClearsLiveFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestFirstRenewalDelayStaggersNumberedAccountsWithoutOverlap(t *testing.T) {
+	if got := firstRenewalDelay(5*time.Minute, "state/accounts/01-account", "adsid-1"); got != 5*time.Minute {
+		t.Fatalf("short interval was altered: %v", got)
+	}
+	interval := 2 * time.Hour
+	dirs := []string{
+		"state/accounts/01-account", "state/accounts/02-account", "state/accounts/03-account",
+		"state/accounts/04-account", "state/accounts/05-account", "state/accounts/06-account",
+		"state/accounts/09-account",
+	}
+	delays := make([]time.Duration, len(dirs))
+	for i, dir := range dirs {
+		d := firstRenewalDelay(interval, dir, fmt.Sprintf("adsid-%d", i+1))
+		if d < time.Hour || d > interval {
+			t.Fatalf("delay out of bounds for %s: %v", dir, d)
+		}
+		if again := firstRenewalDelay(interval, dir, fmt.Sprintf("adsid-%d", i+1)); again != d {
+			t.Fatalf("delay not deterministic for %s: %v != %v", dir, again, d)
+		}
+		delays[i] = d
+	}
+	for i := range delays {
+		for j := i + 1; j < len(delays); j++ {
+			diff := delays[i] - delays[j]
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff < 4*time.Minute {
+				t.Fatalf("accounts %s (%v) and %s (%v) renewed too close together (%v)", dirs[i], delays[i], dirs[j], delays[j], diff)
+			}
+		}
+	}
+	unnumbered := firstRenewalDelay(interval, "state/custom", "adsid-custom")
+	if unnumbered < time.Hour || unnumbered > interval {
+		t.Fatalf("unnumbered fallback delay out of bounds: %v", unnumbered)
+	}
+}

@@ -2,10 +2,15 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Laky-64/appleservices"
@@ -166,6 +171,52 @@ func renewWithReconnect(begin, fresh func() (maintainedLogin, error), accountID 
 		*gate = reconnectGate{}
 	}
 	return login, devices, err
+}
+
+// firstRenewalDelay staggers each worker's first periodic renewal tick so
+// accounts launched together by the dashboard do not send simultaneous GSA
+// password logins from the same exit IP every refresh interval.
+func firstRenewalDelay(interval time.Duration, dir, accountID string) time.Duration {
+	if interval < 10*time.Minute {
+		return interval
+	}
+	spread := interval / 2
+	if spread > 60*time.Minute {
+		spread = 60 * time.Minute
+	}
+	seed := accountID
+	if seed == "" {
+		seed = filepath.Base(filepath.Clean(dir))
+	}
+	sum := sha256.Sum256([]byte("renewal-stagger\x00" + seed))
+	var offset time.Duration
+	if slot, ok := accountDirectorySlot(dir); ok && spread >= 5*time.Minute {
+		step := 5 * time.Minute
+		slots := int(spread / step)
+		jitter := time.Duration(binary.BigEndian.Uint64(sum[:8])%60) * time.Second
+		offset = time.Duration((slot-1)%slots)*step + jitter
+	} else {
+		offsetSec := binary.BigEndian.Uint64(sum[:8]) % uint64(spread/time.Second)
+		offset = time.Duration(offsetSec) * time.Second
+	}
+	delay := interval - offset
+	if delay < time.Minute {
+		return time.Minute
+	}
+	return delay
+}
+
+func accountDirectorySlot(dir string) (int, bool) {
+	base := filepath.Base(filepath.Clean(dir))
+	prefix, _, found := strings.Cut(base, "-")
+	if !found || prefix == "" {
+		return 0, false
+	}
+	slot, err := strconv.Atoi(prefix)
+	if err != nil || slot <= 0 {
+		return 0, false
+	}
+	return slot, true
 }
 
 func transientLoginFailure(err error) bool {
