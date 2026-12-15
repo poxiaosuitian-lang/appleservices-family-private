@@ -219,6 +219,32 @@ func accountDirectorySlot(dir string) (int, bool) {
 	return slot, true
 }
 
+// postPushRecoveryDelay spreads post-outage session recovery across workers
+// whose APS connections reconnect simultaneously when the network returns, so
+// multiple accounts do not trigger GSA password logins in the same second.
+func postPushRecoveryDelay(dir, accountID string) time.Duration {
+	seed := accountID
+	if seed == "" {
+		seed = filepath.Base(filepath.Clean(dir))
+	}
+	sum := sha256.Sum256([]byte("post-push-recovery\x00" + seed))
+	jitter := time.Duration(binary.BigEndian.Uint64(sum[:8])%10) * time.Second
+	if slot, ok := accountDirectorySlot(dir); ok {
+		return 5*time.Second + time.Duration((slot-1)%12)*20*time.Second + jitter
+	}
+	return 5*time.Second + time.Duration(binary.BigEndian.Uint64(sum[8:16])%120)*time.Second
+}
+
+func shouldFinishInterruptedRenewal(resultOK bool, resultStage, statusState string, verificationRequired, blocked bool, password string) bool {
+	if strings.TrimSpace(password) == "" || verificationRequired || blocked || accountstate.Restricted(statusState) {
+		return false
+	}
+	if resultOK && resultStage == "device_identity_refresh_required" {
+		return true
+	}
+	return !resultOK && statusState == "reconnect_required"
+}
+
 func transientLoginFailure(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, errVerificationRequired) {
 		return false
@@ -298,10 +324,22 @@ func (r *renewalRetry) onPushRestored() bool {
 	}
 	r.pushUsed = true
 	r.interrupted = false
+	r.delay = 0
 	if r.timer != nil {
 		r.timer.Stop()
 		r.timer = nil
 	}
+	return true
+}
+
+func (r *renewalRetry) schedulePostPush(delay time.Duration) bool {
+	if !r.onPushRestored() {
+		return false
+	}
+	if delay < time.Second {
+		delay = time.Second
+	}
+	r.timer = time.NewTimer(delay)
 	return true
 }
 

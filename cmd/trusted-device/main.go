@@ -1939,9 +1939,8 @@ func run() (runErr error) {
 			if err := status.save(*dir); err != nil {
 				return err
 			}
-			if result.err == nil && renewalRecovery.onPushRestored() {
-				renewSessionFor(checkSessionOnly)
-				writeRuntimeDiagnostic(os.Stderr, time.Now(), "Post-push session check state="+status.State)
+			if result.err == nil && renewalRecovery.schedulePostPush(postPushRecoveryDelay(*dir, accountID)) {
+				writeRuntimeDiagnostic(os.Stderr, time.Now(), "Scheduled staggered post-push session recovery.")
 			}
 		case command := <-panelCommands:
 			if command.Context.Err() != nil {
@@ -1967,13 +1966,16 @@ func run() (runErr error) {
 			command.Reply <- result
 		case <-renewalRecovery.channel():
 			result := renewSessionFor(checkSessionOnly)
-			if result.OK && result.Stage == "device_identity_refresh_required" {
+			if shouldFinishInterruptedRenewal(result.OK, result.Stage, status.State, status.VerificationRequired, reconnect.blocked, password) {
 				// Network recovered after an interrupted regular renewal and the
-				// device token is expired; finish the regular renewal once.
+				// saved session or device token expired while offline; finish the
+				// regular renewal once with the saved password.
 				result = renew()
 			}
 			if result.OK && result.Stage == "" {
 				writeRuntimeDiagnostic(os.Stderr, time.Now(), "Session restored after a temporary connection failure.")
+			} else {
+				writeRuntimeDiagnostic(os.Stderr, time.Now(), "Post-recovery session check state="+status.State)
 			}
 		case <-refresh.C:
 			if refreshStaggered {

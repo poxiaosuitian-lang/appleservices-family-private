@@ -698,3 +698,81 @@ func TestFirstRenewalDelayStaggersNumberedAccountsWithoutOverlap(t *testing.T) {
 		t.Fatalf("unnumbered fallback delay out of bounds: %v", unnumbered)
 	}
 }
+
+func TestPostPushRecoveryStaggersAndAllowsFinishingInterruptedRenewal(t *testing.T) {
+	dirs := []string{
+		"state/accounts/01-account", "state/accounts/05-account",
+		"state/accounts/06-account", "state/accounts/09-account",
+	}
+	delays := make([]time.Duration, len(dirs))
+	for i, dir := range dirs {
+		d := postPushRecoveryDelay(dir, fmt.Sprintf("adsid-%d", i+1))
+		if d < 5*time.Second || d > 4*time.Minute {
+			t.Fatalf("postPushRecoveryDelay(%s) = %v out of bounds", dir, d)
+		}
+		delays[i] = d
+	}
+	for i := range delays {
+		for j := i + 1; j < len(delays); j++ {
+			diff := delays[i] - delays[j]
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff < 10*time.Second {
+				t.Fatalf("post-push delays too close: %s=%v %s=%v", dirs[i], delays[i], dirs[j], delays[j])
+			}
+		}
+	}
+
+	// Simulate a long outage that exhausts all 3 short retries before push returns.
+	var retry renewalRetry
+	defer retry.stop()
+	for range 4 {
+		retry.afterFailure(io.EOF)
+	}
+	if retry.channel() != nil {
+		t.Fatal("expected retry timer to stop after exhausting short retries")
+	}
+	if !retry.schedulePostPush(15 * time.Second) {
+		t.Fatal("schedulePostPush did not arm recovery after long outage")
+	}
+	if retry.channel() == nil || retry.delay != 0 {
+		t.Fatalf("schedulePostPush did not reset backoff or arm timer: delay=%v chan=%v", retry.delay, retry.channel())
+	}
+	// A brief transport error right after push reconnect must get fresh short retries,
+	// while flapping push cannot re-arm on the same failure cycle.
+	retry.afterFailure(io.EOF)
+	if retry.channel() == nil || retry.delay != 30*time.Second {
+		t.Fatalf("post-push transient error did not get fresh 30s retry: delay=%v", retry.delay)
+	}
+	if retry.schedulePostPush(15 * time.Second) {
+		t.Fatal("flapping push re-armed recovery in same failure cycle")
+	}
+
+	// Decision matrix for finishing interrupted renewal after network recovers.
+	cases := []struct {
+		name     string
+		ok       bool
+		stage    string
+		state    string
+		verify   bool
+		blocked  bool
+		password string
+		want     bool
+	}{
+		{"device-expired-with-password", true, "device_identity_refresh_required", "device_identity_refresh_required", false, false, "pw", true},
+		{"full-session-expired-with-password", false, "", "reconnect_required", false, false, "pw", true},
+		{"already-online", true, "", "online", false, false, "pw", false},
+		{"still-transport-failing", false, "", "refresh_failed", false, false, "pw", false},
+		{"missing-password", true, "device_identity_refresh_required", "device_identity_refresh_required", false, false, "", false},
+		{"blocked-gate", true, "device_identity_refresh_required", "device_identity_refresh_required", false, true, "pw", false},
+		{"verification-required", true, "device_identity_refresh_required", "device_identity_refresh_required", true, false, "pw", false},
+		{"account-locked", false, "", "account_locked", false, false, "pw", false},
+		{"account-disabled", false, "", "account_disabled", false, false, "pw", false},
+	}
+	for _, tc := range cases {
+		if got := shouldFinishInterruptedRenewal(tc.ok, tc.stage, tc.state, tc.verify, tc.blocked, tc.password); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
