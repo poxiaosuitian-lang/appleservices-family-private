@@ -529,3 +529,59 @@ func TestWorkerRefreshEveryDefaultsToTwoHoursAndRespectsConfig(t *testing.T) {
 		t.Fatalf("configured workerRefreshEvery() = %v, want 4h", got)
 	}
 }
+
+func TestDashboardDecodesLargeWorkerActionResponseAndAppPasswordRotate(t *testing.T) {
+	dir := t.TempDir()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := New(Config{Dir: dir, Worker: executable, Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.listener.Close()
+	controller, err := control.New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer controller.Close()
+	data, _ := json.Marshal(map[string]any{"pid": os.Getpid(), "running": true, "authenticated": true, "state": "online"})
+	if err := os.WriteFile(filepath.Join(dir, "runtime.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	largeMsg := strings.Repeat("x", 220*1024)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 2; i++ {
+			cmd := <-controller.Commands
+			switch cmd.Action.Action {
+			case "hme-list":
+				cmd.Reply <- control.Result{OK: true, Message: largeMsg}
+			case "app-password-rotate":
+				cmd.Reply <- control.Result{OK: true, Message: cmd.Action.Label}
+			default:
+				cmd.Reply <- control.Result{OK: false, Message: "unexpected"}
+			}
+		}
+	}()
+
+	var largeResult control.Result
+	if err := server.call(context.Background(), "/action", control.Action{Action: "hme-list"}, &largeResult); err != nil {
+		t.Fatalf("call(hme-list >128KiB) failed: %v", err)
+	}
+	if !largeResult.OK || len(largeResult.Message) != len(largeMsg) {
+		t.Fatalf("unexpected large result: ok=%v len=%d", largeResult.OK, len(largeResult.Message))
+	}
+
+	var rotateResult control.Result
+	if err := server.call(context.Background(), "/action", control.Action{Action: "app-password-rotate", Label: "250405"}, &rotateResult); err != nil {
+		t.Fatalf("call(app-password-rotate) failed: %v", err)
+	}
+	if !rotateResult.OK || rotateResult.Message != "250405" {
+		t.Fatalf("unexpected rotate result: %+v", rotateResult)
+	}
+	<-done
+}

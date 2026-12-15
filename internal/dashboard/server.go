@@ -561,7 +561,7 @@ func (s *Server) callFor(ctx context.Context, dir, path string, body any, result
 		data, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
 		return workerHTTPError(response.StatusCode, data, body)
 	}
-	if json.NewDecoder(io.LimitReader(response.Body, 128*1024)).Decode(result) != nil {
+	if json.NewDecoder(io.LimitReader(response.Body, 4<<20)).Decode(result) != nil {
 		return errors.New("后台返回了无效数据")
 	}
 	return nil

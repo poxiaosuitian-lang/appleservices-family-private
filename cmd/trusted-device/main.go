@@ -967,6 +967,18 @@ func run() (runErr error) {
 			}
 			return control.Result{OK: true, Message: "服务器已导入账号，隐藏邮箱和 IMAP 均已验证 · " + id, Stage: "hme-server-sync", AppPassword: rotatedRes.AppPassword}
 		}
+		if action == "app-password-rotate" {
+			queryCtx, done := context.WithTimeout(actionCtx, 165*time.Second)
+			defer done()
+			_, rotatedRes := rotateAppPasswordWithLabel(queryCtx, *dir, appleID, password, commandLabel, store, func() (appPasswordPortal, error) {
+				portal, err := icloud.NewAppleAccountClientWithStore(*dir, appleID)
+				if err == nil {
+					portal.SetSecurityQuestionsProvider(securityAnswers)
+				}
+				return portal, err
+			}, uniqueGenerateCode)
+			return rotatedRes
+		}
 		if action == "app-password-ensure" || action == "app-password-save" || action == "app-password-auto" {
 			manual := ""
 			if action == "app-password-save" {

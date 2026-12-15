@@ -291,3 +291,35 @@ func TestRotateAppPasswordReauthenticatesAndAvoidsExistingLabel(t *testing.T) {
 		t.Fatalf("unexpected rotation outcome: rotated=%+v res=%+v label=%q", rotated, res, portal.createdLabel)
 	}
 }
+
+func TestRotateAppPasswordWithPreferredLabel(t *testing.T) {
+	t.Run("uses preferred label when free", func(t *testing.T) {
+		dir := t.TempDir()
+		vault := &fakeAppVault{record: &appPasswordRecord{Password: testAppSecret, Label: appPasswordLabel, ID: "1"}}
+		portal := &rotatingAppPortal{
+			fakeAppPortal: fakeAppPortal{list: []icloud.AppSpecificPassword{{ID: "1", Label: appPasswordLabel}}},
+		}
+		rotated, res := rotateAppPasswordWithLabel(context.Background(), dir, "owner@example.test", "primary-secret", "250405", vault, func() (appPasswordPortal, error) {
+			return portal, nil
+		}, nil)
+		if !res.OK || rotated == nil || rotated.Label != "250405" || portal.createdLabel != "250405" || res.AppPassword == nil || res.AppPassword.Label != "250405" {
+			t.Fatalf("unexpected custom-label rotation: rotated=%+v res=%+v label=%q", rotated, res, portal.createdLabel)
+		}
+	})
+
+	t.Run("avoids collision on preferred label", func(t *testing.T) {
+		got := nextAppPasswordLabelFor([]icloud.AppSpecificPassword{{ID: "1", Label: "250405"}}, "250405")
+		if got != "250405-2" {
+			t.Fatalf("nextAppPasswordLabelFor collision = %q, want 250405-2", got)
+		}
+	})
+
+	t.Run("falls back to default when empty or oversized", func(t *testing.T) {
+		if got := nextAppPasswordLabelFor(nil, "   "); got != appPasswordLabel {
+			t.Fatalf("blank label = %q, want %q", got, appPasswordLabel)
+		}
+		if got := nextAppPasswordLabelFor(nil, strings.Repeat("a", 65)); got != appPasswordLabel {
+			t.Fatalf("oversized label = %q, want %q", got, appPasswordLabel)
+		}
+	})
+}
