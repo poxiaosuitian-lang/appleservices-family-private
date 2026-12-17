@@ -530,6 +530,9 @@ func run() (runErr error) {
 	if ctx.Err() != nil {
 		return nil
 	}
+	if checked != nil && checked.fallbackErr != nil {
+		writeRuntimeDiagnostic(os.Stderr, time.Now(), "Startup password fallback failed: "+renewalDiagnostic(checked.fallbackErr))
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "Could not verify account device status:", err)
 	} else {
