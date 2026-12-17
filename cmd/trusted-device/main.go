@@ -522,7 +522,7 @@ func run() (runErr error) {
 		devices, err = checked.devices, checked.deviceErr
 	} else {
 		fmt.Println("Apple accepted the registration request. Waiting for real AuthKit delivery; trusted-device reception is not yet verified.")
-		devices, err = active.AccountDevices()
+		devices, err = readFreshDevices(active)
 	}
 	if accountTerminalState(err) != "" {
 		return err
@@ -655,6 +655,10 @@ func run() (runErr error) {
 	refreshStaggered := firstRefreshDelay != *refreshEvery
 	var renewalRecovery renewalRetry
 	defer renewalRecovery.stop()
+	if startupErr := startupRecoveryError(checked, deviceManagementExpired, reconnect.blocked, password); startupErr != nil {
+		renewalRecovery.afterFailure(startupErr)
+		writeRuntimeDiagnostic(os.Stderr, time.Now(), "Scheduled automatic recovery after transient startup login failure.")
+	}
 	var renewalPending *appleservices.Login
 	renewalFactor := initialVerificationFactor(renewalMethod)
 	var renewalLastSent time.Time

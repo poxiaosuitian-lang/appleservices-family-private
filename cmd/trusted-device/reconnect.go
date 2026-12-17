@@ -34,9 +34,10 @@ type startupLogin interface {
 // A non-nil check belongs to the saved session whose iCloud access was
 // verified. A fresh login must read its own device list after registration.
 type startupCheck struct {
-	devices   []appleservices.AccountDevice
-	deviceErr error
-	quota     *appleservices.StorageInfo
+	devices     []appleservices.AccountDevice
+	deviceErr   error
+	quota       *appleservices.StorageInfo
+	fallbackErr error
 }
 
 // A 401 from the generic quota URL alone does not establish that the
@@ -116,11 +117,19 @@ func resumeWithReconnect[T startupLogin](ctx context.Context, resume, fresh func
 	if err != nil || accountTerminalState(freshErr) != "" {
 		return zero, nil, freshErr
 	}
+	check.fallbackErr = freshErr
 	if transientLoginFailure(freshErr) {
 		gate.blocked = false
 		gate.deviceRefused = true
 	}
 	return login, check, nil
+}
+
+func startupRecoveryError(checked *startupCheck, deviceManagementExpired, blocked bool, password string) error {
+	if !deviceManagementExpired || blocked || strings.TrimSpace(password) == "" || checked == nil || !transientLoginFailure(checked.fallbackErr) {
+		return nil
+	}
+	return checked.fallbackErr
 }
 
 type renewalMode uint8
@@ -132,6 +141,22 @@ const (
 )
 
 var postRegisterReadbackDelays = []time.Duration{2 * time.Second, 4 * time.Second, 6 * time.Second}
+
+func readFreshDevices(candidate interface {
+	AccountDevices() ([]appleservices.AccountDevice, error)
+}) ([]appleservices.AccountDevice, error) {
+	devices, err := candidate.AccountDevices()
+	for _, wait := range postRegisterReadbackDelays {
+		if !deviceAuthenticationExpired(err) {
+			break
+		}
+		if wait > 0 {
+			time.Sleep(wait)
+		}
+		devices, err = candidate.AccountDevices()
+	}
+	return devices, err
+}
 
 func adoptFreshRenewal(candidate maintainedLogin, accountID string, registration appleservices.DeviceRegistration) (maintainedLogin, []appleservices.AccountDevice, error) {
 	if candidate == nil {
@@ -150,16 +175,7 @@ func adoptFreshRenewal(candidate maintainedLogin, accountID string, registration
 	if err := candidate.RegisterDevice(registration); err != nil {
 		return nil, nil, err
 	}
-	devices, err := candidate.AccountDevices()
-	for _, wait := range postRegisterReadbackDelays {
-		if !deviceAuthenticationExpired(err) {
-			break
-		}
-		if wait > 0 {
-			time.Sleep(wait)
-		}
-		devices, err = candidate.AccountDevices()
-	}
+	devices, err := readFreshDevices(candidate)
 	if err != nil {
 		return nil, nil, err
 	}

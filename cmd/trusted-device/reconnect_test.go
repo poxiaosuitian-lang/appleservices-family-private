@@ -886,3 +886,43 @@ func TestFreshRenewalRetriesPostRegistrationDevice401WithoutReplayingLogin(t *te
 		}
 	})
 }
+
+func TestStartupTransientFallbackSchedulesRecoveryWithoutRetryingRejections(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		freshErr    error
+		wantRecover bool
+		wantDelay   time.Duration
+	}{
+		{"gsa-rate-limit-22406", &gsa.AuthenticationError{Code: -22406}, true, 2 * time.Minute},
+		{"transport-eof", io.EOF, true, 30 * time.Second},
+		{"wrong-password-20101", &gsa.AuthenticationError{Code: -20101}, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gate reconnectGate
+			resumed := &quotaCheckedLogin{fakeMaintainedLogin: fakeMaintainedLogin{
+				account: "owner",
+				listErr: &gsa.DeviceRequestError{HTTPStatus: 401},
+			}}
+			got, checked, err := resumeWithReconnect(context.Background(),
+				func() (*quotaCheckedLogin, error) { return resumed, nil },
+				func() (*quotaCheckedLogin, error) { return nil, tc.freshErr },
+				"saved-secret", &gate)
+			if err != nil || got != resumed || checked == nil || !errors.Is(checked.fallbackErr, tc.freshErr) {
+				t.Fatalf("unexpected startup fallback state: err=%v checked=%+v", err, checked)
+			}
+			recoveryErr := startupRecoveryError(checked, deviceAuthenticationExpired(checked.deviceErr), gate.blocked, "saved-secret")
+			if (recoveryErr != nil) != tc.wantRecover {
+				t.Fatalf("startupRecoveryError = %v, wantRecover=%v (blocked=%v)", recoveryErr, tc.wantRecover, gate.blocked)
+			}
+			if tc.wantRecover {
+				var retry renewalRetry
+				defer retry.stop()
+				retry.afterFailure(recoveryErr)
+				if retry.channel() == nil || retry.delay != tc.wantDelay {
+					t.Fatalf("scheduled delay=%v chan=%v, want %v", retry.delay, retry.channel(), tc.wantDelay)
+				}
+			}
+		})
+	}
+}
