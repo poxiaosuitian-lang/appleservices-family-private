@@ -141,6 +141,7 @@ const (
 )
 
 var postRegisterReadbackDelays = []time.Duration{2 * time.Second, 4 * time.Second, 6 * time.Second}
+var postDelegateRetryDelay = 2 * time.Second
 
 func readFreshDevices(candidate interface {
 	AccountDevices() ([]appleservices.AccountDevice, error)
@@ -158,31 +159,37 @@ func readFreshDevices(candidate interface {
 	return devices, err
 }
 
-func adoptFreshRenewal(candidate maintainedLogin, accountID string, registration appleservices.DeviceRegistration) (maintainedLogin, []appleservices.AccountDevice, error) {
+func adoptFreshRenewal(candidate maintainedLogin, accountID string, registration appleservices.DeviceRegistration) (maintainedLogin, []appleservices.AccountDevice, bool, error) {
 	if candidate == nil {
-		return nil, nil, errors.New("session renewal returned nil login")
+		return nil, nil, false, errors.New("session renewal returned nil login")
 	}
 	if candidate.NeedsTwoFactor() {
-		return nil, nil, errVerificationRequired
+		return nil, nil, false, errVerificationRequired
 	}
 	client, err := candidate.Client()
+	if err != nil && isTransientDelegateFailure(err) {
+		if postDelegateRetryDelay > 0 {
+			time.Sleep(postDelegateRetryDelay)
+		}
+		client, err = candidate.Client()
+	}
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	if client == nil || client.ADSID != accountID {
-		return nil, nil, errors.New("session renewal returned a different account")
+		return nil, nil, false, errors.New("session renewal returned a different account")
 	}
 	if err := candidate.RegisterDevice(registration); err != nil {
-		return nil, nil, err
+		return nil, nil, true, err
 	}
 	devices, err := readFreshDevices(candidate)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, true, err
 	}
 	if err := candidate.SaveSession(); err != nil {
-		return nil, nil, err
+		return nil, nil, true, err
 	}
-	return candidate, devices, nil
+	return candidate, devices, true, nil
 }
 
 func renewWithReconnect(begin, fresh func() (maintainedLogin, error), accountID string, registration appleservices.DeviceRegistration, mode renewalMode, password string, gate *reconnectGate) (maintainedLogin, []appleservices.AccountDevice, error) {
@@ -218,7 +225,13 @@ func renewWithReconnect(begin, fresh func() (maintainedLogin, error), accountID 
 			gate.blocked = !transientLoginFailure(loginErr)
 			err = loginErr
 		} else {
-			login, devices, err = adoptFreshRenewal(candidate, accountID, registration)
+			var registered bool
+			login, devices, registered, err = adoptFreshRenewal(candidate, accountID, registration)
+			if err != nil && !registered && transientLoginFailure(err) {
+				// Device registration never ran; a transient iCloud delegate
+				// failure must not permanently lock out automatic recovery.
+				gate.blocked = false
+			}
 		}
 	}
 	if err == nil {
@@ -324,11 +337,30 @@ func isTransientGSARateLimit(err error) bool {
 	return errors.As(err, &auth) && auth.Code == -22406
 }
 
+func isTransientDelegateFailure(err error) bool {
+	var delegate *icloud.DelegateError
+	if !errors.As(err, &delegate) {
+		return false
+	}
+	if delegate.Transport || delegate.HTTPStatus/100 == 5 {
+		return true
+	}
+	return delegate.HTTPStatus == 0 && delegate.Stage == "mobileme delegate refused status=1"
+}
+
+func isCalmBackoffFailure(err error) bool {
+	if isTransientGSARateLimit(err) {
+		return true
+	}
+	var delegate *icloud.DelegateError
+	return errors.As(err, &delegate) && !delegate.Transport && delegate.HTTPStatus == 0 && delegate.Stage == "mobileme delegate refused status=1"
+}
+
 func transientLoginFailure(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, errVerificationRequired) {
 		return false
 	}
-	if isTransientGSARateLimit(err) {
+	if isTransientGSARateLimit(err) || isTransientDelegateFailure(err) {
 		return true
 	}
 	if status := loginHTTPStatus(err); status != 0 {
@@ -426,9 +458,9 @@ func (r *renewalRetry) schedulePostPush(delay time.Duration) bool {
 }
 
 func (r *renewalRetry) afterFailure(err error) {
-	if isTransientGSARateLimit(err) {
-		// Give GSA rate limiting a single calm 2-minute cooldown rather than
-		// rapid 30s retries or push-triggered immediate replays.
+	if isCalmBackoffFailure(err) {
+		// Give GSA rate limiting or transient mobileme status=1 refusals a single
+		// calm 2-minute cooldown rather than rapid 30s retries or push replays.
 		r.interrupted = false
 		if r.timer != nil {
 			r.timer.Stop()
@@ -557,7 +589,20 @@ func renewalDiagnostic(err error) string {
 		}
 		return fmt.Sprintf("storage http=%d", storage.HTTPStatus)
 	case errors.As(err, &delegate):
-		return fmt.Sprintf("delegate http=%d", delegate.HTTPStatus)
+		if delegate.Transport {
+			return "delegate transport"
+		}
+		msg := fmt.Sprintf("delegate http=%d", delegate.HTTPStatus)
+		if delegate.Stage != "" {
+			msg += " stage=" + delegate.Stage
+		}
+		if delegate.ErrorID != "" {
+			msg += " error_id=" + delegate.ErrorID
+		}
+		if delegate.ReasonCode != "" {
+			msg += " reason=" + delegate.ReasonCode
+		}
+		return msg
 	case errors.As(err, &response):
 		return fmt.Sprintf("handshake http=%d", response.HTTPStatusCode())
 	default:

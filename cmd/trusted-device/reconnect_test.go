@@ -141,7 +141,7 @@ func TestTransientLoginFailureClassification(t *testing.T) {
 		{&icloud.StorageError{Stage: "authentication"}, false}, {&icloud.StorageError{HTTPStatus: 403}, false},
 		{&gsa.AuthenticationError{HTTPStatus: 503}, true}, {&gsa.AuthenticationError{Code: -22406}, true}, {&gsa.AuthenticationError{Code: -20101}, false},
 		{&gsa.DeviceRequestError{HTTPStatus: 429}, false}, {&gsa.DeviceRequestError{Transport: true}, true},
-		{&icloud.DelegateError{Transport: true}, true}, {errVerificationRequired, false},
+		{&icloud.DelegateError{Transport: true}, true}, {&icloud.DelegateError{Stage: "mobileme delegate refused status=1"}, true}, {errVerificationRequired, false},
 		{errors.New("different account"), false},
 	} {
 		if transientLoginFailure(tc.err) != tc.want {
@@ -925,4 +925,103 @@ func TestStartupTransientFallbackSchedulesRecoveryWithoutRetryingRejections(t *t
 			}
 		})
 	}
+}
+
+type delegateSequenceLogin struct {
+	fakeMaintainedLogin
+	clientErrs []error
+}
+
+func (l *delegateSequenceLogin) Client() (*appleservices.Client, error) {
+	idx := l.clientCalls
+	l.clientCalls++
+	if idx < len(l.clientErrs) && l.clientErrs[idx] != nil {
+		return nil, l.clientErrs[idx]
+	}
+	return &appleservices.Client{ADSID: l.account}, nil
+}
+
+func TestFreshRenewalHandlesTransientDelegateFailureWithoutPermanentBlock(t *testing.T) {
+	savedDelay := postDelegateRetryDelay
+	postDelegateRetryDelay = 0
+	defer func() { postDelegateRetryDelay = savedDelay }()
+
+	t.Run("retries-transient-delegate-once-on-same-candidate", func(t *testing.T) {
+		var gate reconnectGate
+		begin := func() (maintainedLogin, error) {
+			return &fakeMaintainedLogin{account: "owner", listErr: &gsa.DeviceRequestError{HTTPStatus: 401}}, nil
+		}
+		candidate := &delegateSequenceLogin{
+			fakeMaintainedLogin: fakeMaintainedLogin{account: "owner"},
+			clientErrs:          []error{&icloud.DelegateError{Stage: "mobileme delegate refused status=1"}, nil},
+		}
+		freshCalls := 0
+		got, devices, err := renewWithReconnect(begin, func() (maintainedLogin, error) {
+			freshCalls++
+			return candidate, nil
+		}, "owner", appleservices.DeviceRegistration{}, renewNormally, "fixture", &gate)
+		if err != nil || got != candidate || len(devices) != 1 || freshCalls != 1 || candidate.clientCalls != 2 || candidate.registered != 1 || candidate.saved != 1 || gate.blocked {
+			t.Fatalf("transient delegate retry failed: err=%v fresh=%d client=%d reg=%d saved=%d blocked=%v",
+				err, freshCalls, candidate.clientCalls, candidate.registered, candidate.saved, gate.blocked)
+		}
+	})
+
+	t.Run("unblocks-gate-when-pre-registration-delegate-keeps-failing-transiently", func(t *testing.T) {
+		var gate reconnectGate
+		var retry renewalRetry
+		defer retry.stop()
+		begin := func() (maintainedLogin, error) {
+			return &fakeMaintainedLogin{account: "owner", listErr: &gsa.DeviceRequestError{HTTPStatus: 401}}, nil
+		}
+		status1 := &icloud.DelegateError{Stage: "mobileme delegate refused status=1"}
+		first := &delegateSequenceLogin{
+			fakeMaintainedLogin: fakeMaintainedLogin{account: "owner"},
+			clientErrs:          []error{status1, status1},
+		}
+		second := &fakeMaintainedLogin{account: "owner"}
+		freshCalls := 0
+		fresh := func() (maintainedLogin, error) {
+			freshCalls++
+			if freshCalls == 1 {
+				return first, nil
+			}
+			return second, nil
+		}
+		_, _, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, renewNormally, "fixture", &gate)
+		if !errors.Is(err, status1) || first.registered != 0 || first.saved != 0 || gate.blocked {
+			t.Fatalf("pre-registration transient delegate failure blocked gate or registered: err=%v reg=%d saved=%d blocked=%v",
+				err, first.registered, first.saved, gate.blocked)
+		}
+		retry.afterFailure(err)
+		if retry.channel() == nil || retry.delay != 2*time.Minute || retry.onPushRestored() {
+			t.Fatalf("mobileme status=1 did not schedule calm 2m retry: delay=%v chan=%v", retry.delay, retry.channel())
+		}
+		got, devices, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, renewNormally, "fixture", &gate)
+		if err != nil || got != second || len(devices) != 1 || gate.blocked || freshCalls != 2 {
+			t.Fatalf("next renewal did not recover after transient delegate failure: err=%v fresh=%d blocked=%v", err, freshCalls, gate.blocked)
+		}
+	})
+
+	t.Run("non-transient-delegate-refusal-stays-blocked", func(t *testing.T) {
+		var gate reconnectGate
+		begin := func() (maintainedLogin, error) {
+			return &fakeMaintainedLogin{account: "owner", listErr: &gsa.DeviceRequestError{HTTPStatus: 401}}, nil
+		}
+		forbidden := &icloud.DelegateError{HTTPStatus: 403, Stage: "loginDelegates refused"}
+		candidate := &delegateSequenceLogin{
+			fakeMaintainedLogin: fakeMaintainedLogin{account: "owner"},
+			clientErrs:          []error{forbidden},
+		}
+		_, _, err := renewWithReconnect(begin, func() (maintainedLogin, error) { return candidate, nil }, "owner", appleservices.DeviceRegistration{}, renewNormally, "fixture", &gate)
+		if !errors.Is(err, forbidden) || candidate.clientCalls != 1 || candidate.registered != 0 || !gate.blocked {
+			t.Fatalf("non-transient delegate refusal was retried or left unblocked: err=%v client=%d reg=%d blocked=%v",
+				err, candidate.clientCalls, candidate.registered, gate.blocked)
+		}
+		if diag := renewalDiagnostic(&icloud.DelegateError{Transport: true}); diag != "delegate transport" {
+			t.Fatalf("delegate transport diagnostic = %q", diag)
+		}
+		if diag := renewalDiagnostic(&icloud.DelegateError{Stage: "mobileme delegate refused status=1", ErrorID: "E1"}); diag != "delegate http=0 stage=mobileme delegate refused status=1 error_id=E1" {
+			t.Fatalf("delegate stage diagnostic = %q", diag)
+		}
+	})
 }
