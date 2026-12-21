@@ -720,7 +720,7 @@ func TestPostPushRecoveryStaggersAndAllowsFinishingInterruptedRenewal(t *testing
 	fireTimes := make([]time.Time, len(entries))
 	for i, e := range entries {
 		d := postPushRecoveryDelayAt(e.restoreAt, e.dir, e.adsid)
-		if d < 5*time.Second || d > 6*time.Minute+5*time.Second {
+		if d < 5*time.Second || d > 4*time.Minute+5*time.Second {
 			t.Fatalf("postPushRecoveryDelayAt(%s) = %v out of bounds", e.dir, d)
 		}
 		fireTimes[i] = e.restoreAt.Add(d)
@@ -731,12 +731,12 @@ func TestPostPushRecoveryStaggersAndAllowsFinishingInterruptedRenewal(t *testing
 			if diff < 0 {
 				diff = -diff
 			}
-			// Modulo 360s cycle separation must also stay >= 20s.
-			modDiff := diff % (360 * time.Second)
-			if modDiff > 180*time.Second {
-				modDiff = 360*time.Second - modDiff
+			// Modulo 240s cycle separation must also stay >= 15s.
+			modDiff := diff % (240 * time.Second)
+			if modDiff > 120*time.Second {
+				modDiff = 240*time.Second - modDiff
 			}
-			if modDiff < 20*time.Second {
+			if modDiff < 15*time.Second {
 				t.Fatalf("post-push fire times too close: %s=%v %s=%v (modDiff=%v)", entries[i].dir, fireTimes[i], entries[j].dir, fireTimes[j], modDiff)
 			}
 		}
@@ -1024,4 +1024,25 @@ func TestFreshRenewalHandlesTransientDelegateFailureWithoutPermanentBlock(t *tes
 			t.Fatalf("delegate stage diagnostic = %q", diag)
 		}
 	})
+}
+
+type fakeHTTPStatusError int
+
+func (e fakeHTTPStatusError) Error() string       { return fmt.Sprintf("http %d", int(e)) }
+func (e fakeHTTPStatusError) HTTPStatusCode() int { return int(e) }
+
+func TestHandshake503BacksOffAndStopsInsteadOfLoopingAt30s(t *testing.T) {
+	var retry renewalRetry
+	defer retry.stop()
+	err503 := fakeHTTPStatusError(503)
+	for _, want := range []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute} {
+		retry.afterFailure(err503)
+		if retry.channel() == nil || retry.delay != want || retry.onPushRestored() {
+			t.Fatalf("503 backoff mismatch: delay=%v chan=%v want=%v", retry.delay, retry.channel(), want)
+		}
+	}
+	retry.afterFailure(err503)
+	if retry.channel() != nil {
+		t.Fatal("503 kept looping after 3 bounded retries")
+	}
 }

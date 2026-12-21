@@ -287,7 +287,7 @@ func accountDirectorySlot(dir string) (int, bool) {
 }
 
 // postPushRecoveryDelay assigns each account a non-overlapping wall-clock
-// recovery window (12 slots x 30s = 6m cycle) so workers whose APS connections
+// recovery window (12 slots x 20s = 4m cycle) so workers whose APS connections
 // restore at different times after an outage still never run GSA password
 // logins in the same window.
 func postPushRecoveryDelay(dir, accountID string) time.Duration {
@@ -295,14 +295,14 @@ func postPushRecoveryDelay(dir, accountID string) time.Duration {
 }
 
 func postPushRecoveryDelayAt(now time.Time, dir, accountID string) time.Duration {
-	const cycleSec int64 = 360 // 12 x 30s slots
-	const slotSec int64 = 30
+	const cycleSec int64 = 240 // 12 x 20s slots
+	const slotSec int64 = 20
 	seed := accountID
 	if seed == "" {
 		seed = filepath.Base(filepath.Clean(dir))
 	}
 	sum := sha256.Sum256([]byte("post-push-recovery\x00" + seed))
-	jitterSec := int64(binary.BigEndian.Uint64(sum[:8]) % 10)
+	jitterSec := int64(binary.BigEndian.Uint64(sum[:8]) % 5)
 	var targetSec int64
 	if slot, ok := accountDirectorySlot(dir); ok {
 		targetSec = int64((slot-1)%12)*slotSec + jitterSec

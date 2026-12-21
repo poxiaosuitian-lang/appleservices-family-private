@@ -780,7 +780,9 @@ func run() (runErr error) {
 		active = renewed
 		renewalPending = nil
 		status.VerificationRequired = false
-		renewalRecovery.stop()
+		if !deviceExpired {
+			renewalRecovery.stop()
+		}
 		if panel != nil {
 			panel.SetReady(!*listenOnly && !deviceExpired)
 			ready, ok := active.(interface{ StorePurchaseSessionReady() bool })
@@ -1947,6 +1949,10 @@ func run() (runErr error) {
 				return err
 			}
 			if result.err == nil && renewalRecovery.schedulePostPush(postPushRecoveryDelay(*dir, accountID)) {
+				if status.State == "reconnect_required" || status.State == "refresh_failed" {
+					status.State = "auto_reconnecting"
+					_ = status.save(*dir)
+				}
 				writeRuntimeDiagnostic(os.Stderr, time.Now(), "Scheduled staggered post-push session recovery.")
 			}
 		case command := <-panelCommands:
@@ -1978,6 +1984,8 @@ func run() (runErr error) {
 				// saved session or device token expired while offline; finish the
 				// regular renewal once with the saved password.
 				result = renew()
+			} else if result.OK && result.Stage == "device_identity_refresh_required" {
+				renewalRecovery.stop()
 			}
 			if result.OK && result.Stage == "" {
 				writeRuntimeDiagnostic(os.Stderr, time.Now(), "Session restored after a temporary connection failure.")
