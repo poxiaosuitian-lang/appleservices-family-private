@@ -61,10 +61,16 @@ type Server struct {
 	// original one-account behaviour and its tests keep working unchanged.
 	accounts       []*Account
 	accountsMu     sync.Mutex
-	syncProfilesMu sync.Mutex
-	syncActionMu   sync.Mutex
-	proxyMu        sync.Mutex
-	recoveryStatus sync.Map
+	syncProfilesMu    sync.Mutex
+	syncActionMu      sync.Mutex
+	proxyMu           sync.Mutex
+	proxyRotateMu     sync.Mutex
+	lastProxyRotateAt time.Time
+	proxyFailureSeen  sync.Map
+	probeProxyIP      func(context.Context, string) (proxyProbeInfo, error)
+	nowFunc           func() time.Time
+	proxyCooldownTTL  time.Duration
+	recoveryStatus    sync.Map
 	// registryNote reports why the account list could not be loaded, so a
 	// failure is surfaced instead of silently presenting an empty list.
 	registryNote string
@@ -397,7 +403,9 @@ func (s *Server) accountStatus(account *Account) Status {
 	if account == nil {
 		return status
 	}
-	return s.readStatusFrom(account.Dir)
+	status = s.readStatusFrom(account.Dir)
+	s.observeProxiedWorkerStatus(account, status)
+	return status
 }
 
 // readStatus reads the server's own state directory.
@@ -1398,6 +1406,14 @@ func (s *Server) startInModeInternal(ctx context.Context, dir string, creds cred
 			if detail := lastProcessError(diagnostic.Name()); detail != "" {
 				message += "：" + detail
 			}
+			if reason := proxyFailureReasonFromLog(diagnostic.Name()); reason != "" {
+				rotCtx, rotCancel := context.WithTimeout(context.Background(), 30*time.Second)
+				rot := s.maybeRotateProxyForAccountFailure(rotCtx, account, reason)
+				rotCancel()
+				if rot.Message != "" {
+					message += "（" + rot.Message + "）"
+				}
+			}
 			s.setMessage(account, message)
 		}
 	}()
@@ -1618,6 +1634,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case r.Method == "POST" && r.URL.Path == "/api/proxy/test":
 			s.serveGlobalProxyTest(w, r)
 			return
+		case r.Method == "POST" && r.URL.Path == "/api/proxy/rotate":
+			s.serveGlobalProxyRotate(w, r)
+			return
 		case r.Method == "POST" && r.URL.Path == "/api/start":
 			var creds credentials
 			if !readJSON(w, r, &creds) {
@@ -1755,6 +1774,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if result.OK && result.Stage == "activation-completed" {
 					cacheSafeActionResult(selected, &result)
 					s.setMessage(selected, result.Message)
+				} else if reason, ok := isProxyActionFailure(action.Action, result); ok {
+					rotCtx, rotCancel := context.WithTimeout(r.Context(), 30*time.Second)
+					rot := s.maybeRotateProxyForAccountFailure(rotCtx, selected, reason)
+					rotCancel()
+					if rot.Message != "" {
+						result.Message += "（" + rot.Message + "）"
+					}
 				}
 				json.NewEncoder(w).Encode(result)
 				return
@@ -1781,6 +1807,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			if err := s.callFor(r.Context(), dir, "/action", action, &result); err != nil {
 				result.Message = err.Error()
+			}
+			if selected != nil {
+				if reason, ok := isProxyActionFailure(action.Action, result); ok {
+					rotCtx, rotCancel := context.WithTimeout(r.Context(), 30*time.Second)
+					rot := s.maybeRotateProxyForAccountFailure(rotCtx, selected, reason)
+					rotCancel()
+					if rot.Message != "" {
+						result.Message += "（" + rot.Message + "）"
+					}
+				}
 			}
 			if selected != nil && result.Family != nil && strings.HasPrefix(action.Action, "family-") {
 				helper := filepath.Join(filepath.Dir(s.config.Worker), "familyinspect.exe")

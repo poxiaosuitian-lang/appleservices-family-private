@@ -39,6 +39,9 @@ type globalProxyPublic struct {
 	Username      string `json:"username,omitempty"`
 	PasswordSaved bool   `json:"password_saved"`
 	ActiveCount   int    `json:"active_count"`
+	CurrentIP     string `json:"current_ip,omitempty"`
+	CooldownCount int    `json:"cooldown_count"`
+	CooldownHours int    `json:"cooldown_hours"`
 	Summary       string `json:"summary"`
 }
 
@@ -270,6 +273,8 @@ func (s *Server) serveGlobalProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		pub := publicFromGlobalProxy(cfg)
+		pub.CurrentIP, pub.CooldownCount = s.proxyCooldownSummary()
+		pub.CooldownHours = int(s.proxyCooldownDuration() / time.Hour)
 		if pub.Enabled && pub.Configured {
 			pub.ActiveCount = s.activeOnboardingProxyCount()
 		}
@@ -326,6 +331,11 @@ func (s *Server) serveGlobalProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		cfg.RawURL = parsed.String()
+		state, _ := s.loadProxyCooldownLocked(s.proxyNow())
+		if state.CurrentIP != "" {
+			state.CurrentIP = ""
+			_ = s.saveProxyCooldownLocked(state)
+		}
 	}
 
 	if input.Enabled != nil {
@@ -351,6 +361,10 @@ func (s *Server) serveGlobalProxy(w http.ResponseWriter, r *http.Request) {
 		effective = cfg.RawURL
 		pub.ActiveCount = s.activeOnboardingProxyCount()
 	}
+	state, _ := s.loadProxyCooldownLocked(s.proxyNow())
+	pub.CurrentIP = state.CurrentIP
+	pub.CooldownCount = len(state.Entries)
+	pub.CooldownHours = int(s.proxyCooldownDuration() / time.Hour)
 	s.proxyMu.Unlock()
 
 	updated := s.broadcastGlobalProxy(r.Context(), effective)
@@ -406,7 +420,9 @@ func (s *Server) serveGlobalProxyTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	raw := strings.TrimSpace(input.Proxy)
+	testingSaved := false
 	if raw == "" {
+		testingSaved = true
 		s.proxyMu.Lock()
 		cfg, err := s.loadGlobalProxyLocked()
 		s.proxyMu.Unlock()
@@ -465,26 +481,33 @@ func (s *Server) serveGlobalProxyTest(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{"ok": false, "message": "代理已连通，但出口信息解析失败"})
 		return
 	}
-	locParts := make([]string, 0, 3)
-	for _, p := range []string{info.Country, info.Region, info.City} {
-		if strings.TrimSpace(p) != "" {
-			locParts = append(locParts, strings.TrimSpace(p))
-		}
+	summary := formatProxyLocation(proxyProbeInfo{
+		IP:      info.IP,
+		City:    info.City,
+		Region:  info.Region,
+		Country: info.Country,
+		Org:     info.Org,
+	})
+	cooldownCount := 0
+	inCooldown := false
+	if testingSaved {
+		cooldownCount, inCooldown = s.recordActiveProxyIP(info.IP)
+	} else {
+		_, cooldownCount = s.proxyCooldownSummary()
 	}
-	summary := info.IP
-	if len(locParts) > 0 {
-		summary += " · " + strings.Join(locParts, " / ")
-	}
-	if strings.TrimSpace(info.Org) != "" {
-		summary += " (" + strings.TrimSpace(info.Org) + ")"
+	msg := "代理连通成功：" + summary
+	if inCooldown {
+		msg += "（该 IP 正处于 48 小时冷却期内，建议切换新 IP）"
 	}
 	json.NewEncoder(w).Encode(map[string]any{
-		"ok":      true,
-		"ip":      info.IP,
-		"city":    info.City,
-		"region":  info.Region,
-		"country": info.Country,
-		"org":     info.Org,
-		"message": "代理连通成功：" + summary,
+		"ok":             true,
+		"ip":             info.IP,
+		"city":           info.City,
+		"region":         info.Region,
+		"country":        info.Country,
+		"org":            info.Org,
+		"in_cooldown":    inCooldown,
+		"cooldown_count": cooldownCount,
+		"message":        msg,
 	})
 }

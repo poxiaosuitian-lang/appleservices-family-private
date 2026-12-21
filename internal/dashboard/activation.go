@@ -410,6 +410,14 @@ func (s *Server) autoActivateAndRestart(account *Account, creds credentials) {
 	s.setMessage(account, "检测到账号尚未激活 iCloud，正在自动同意条款并完成首次激活…")
 	result := s.runActivation(context.Background(), account, true, "", true, creds.Password)
 	if !result.OK {
+		if reason, ok := isProxyActionFailure("auto-activation", result); ok {
+			rotCtx, rotCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			rot := s.maybeRotateProxyForAccountFailure(rotCtx, account, reason)
+			rotCancel()
+			if rot.Message != "" {
+				result.Message += "；" + rot.Message
+			}
+		}
 		s.setLaunching(account, false)
 		s.setMessage(account, "自动激活 iCloud 未完成（"+result.Message+"）；请在下方“激活 iCloud”卡片重试")
 		return
