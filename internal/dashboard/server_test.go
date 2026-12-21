@@ -281,6 +281,30 @@ func TestLastProcessErrorMapsRejectedPasswordWithoutExposingLog(t *testing.T) {
 	}
 }
 
+func TestLastProcessErrorMapsProxyHandshakeAndInitDrops(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "worker.err")
+	for _, tc := range []struct {
+		line string
+		want string
+	}{
+		{
+			line: `trusted-device: appleservices: login: gsa: init request: gsa: request failed: Post "https://gsa.apple.com/grandslam/GsService2": net/http: TLS handshake timeout`,
+			want: "握手超时",
+		},
+		{
+			line: `trusted-device: appleservices: login: gsa: init request: gsa: request failed: Post "https://gsa.apple.com/grandslam/GsService2": EOF`,
+			want: "登录服务器中断",
+		},
+	} {
+		if err := os.WriteFile(path, []byte(tc.line+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got := lastProcessError(path); !strings.Contains(got, tc.want) || strings.Contains(got, "gsa.apple.com") {
+			t.Fatalf("lastProcessError(%q) = %q, want %q without raw URL", tc.line, got, tc.want)
+		}
+	}
+}
+
 func TestLastProcessErrorMapsSMSRateLimitWithoutExposingLog(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "worker.err")
 	line := "trusted-device: gsa: fetch boot_args page: status 423; ec=-22981; tooManyCodesSent=true; noTrustedDevices=true"

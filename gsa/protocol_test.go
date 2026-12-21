@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"howett.net/plist"
 )
@@ -304,4 +305,61 @@ func TestAuthKitSecondFactorContextPreservesMacIdentity(t *testing.T) {
 	if h["X-Apple-AK-Context-Type"] != "icloud" || h["X-Apple-I-Client-Bundle-Id"] != "com.apple.systempreferences.AppleIDSettings" {
 		t.Fatal("missing native second-factor context")
 	}
+}
+
+func TestGrandSlamRetriesPreCredentialInitTransportDropAndNeverRetriesComplete(t *testing.T) {
+	savedDelays := gsaInitRetryDelays
+	gsaInitRetryDelays = []time.Duration{0, 0}
+	defer func() { gsaInitRetryDelays = savedDelays }()
+
+	t.Run("retries-init-eof-then-reaches-complete-which-never-retries", func(t *testing.T) {
+		c := NewClient(headerProvider{})
+		initCalls, completeCalls := 0, 0
+		c.transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			data, _ := io.ReadAll(r.Body)
+			var env map[string]any
+			_, _ = plist.Unmarshal(data, &env)
+			req, _ := env["Request"].(map[string]any)
+			op, _ := req["o"].(string)
+			switch op {
+			case "init":
+				initCalls++
+				if initCalls <= 2 {
+					return nil, io.EOF
+				}
+				return plistResponse(t, map[string]any{"Response": map[string]any{
+					"Status": map[string]any{"ec": int64(0)}, "sp": "s2k",
+					"s": []byte{1, 2, 3, 4}, "B": []byte{5, 6, 7, 8}, "c": "challenge-1", "i": int64(1000),
+				}}), nil
+			case "complete":
+				completeCalls++
+				return nil, io.EOF
+			default:
+				t.Fatalf("unexpected op %q", op)
+				return nil, nil
+			}
+		})
+		_, err := c.Login("owner@example.test", "test-only-password")
+		if err == nil || !strings.Contains(err.Error(), "gsa: complete request:") {
+			t.Fatalf("expected complete transport error after init retry, got: %v", err)
+		}
+		if initCalls != 3 || completeCalls != 1 {
+			t.Fatalf("initCalls=%d (want 3), completeCalls=%d (want 1)", initCalls, completeCalls)
+		}
+	})
+
+	t.Run("does-not-retry-init-on-http-status", func(t *testing.T) {
+		for _, status := range []int{401, 429, 503} {
+			c := NewClient(headerProvider{})
+			calls := 0
+			c.transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
+			})
+			_, err := c.Login("owner@example.test", "test-only-password")
+			if err == nil || calls != 1 {
+				t.Fatalf("status %d retried init: calls=%d err=%v", status, calls, err)
+			}
+		}
+	})
 }

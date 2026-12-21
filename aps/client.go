@@ -73,13 +73,12 @@ func (c *Client) Close() error {
 	return nil
 }
 
-func (c *Client) Connect(ctx context.Context) error {
-	if c.connection != nil {
-		return errors.New("aps: connection is already open")
-	}
+var apsDialRetryDelay = 500 * time.Millisecond
+
+func (c *Client) dialCourierTLS(ctx context.Context) (net.Conn, error) {
 	connection, err := dialCourier(ctx, "1-courier.push.apple.com:5223")
 	if err != nil {
-		return errors.New("aps: courier connection failed")
+		return nil, errors.New("aps: courier connection failed")
 	}
 	pool, err := x509.SystemCertPool()
 	if err != nil {
@@ -92,7 +91,30 @@ func (c *Client) Connect(ctx context.Context) error {
 	})
 	if err := secure.HandshakeContext(ctx); err != nil {
 		connection.Close()
-		return errors.New("aps: courier TLS verification or handshake failed")
+		return nil, errors.New("aps: courier TLS verification or handshake failed")
+	}
+	return secure, nil
+}
+
+func (c *Client) Connect(ctx context.Context) error {
+	if c.connection != nil {
+		return errors.New("aps: connection is already open")
+	}
+	secure, err := c.dialCourierTLS(ctx)
+	if err != nil && ctx.Err() == nil {
+		if apsDialRetryDelay > 0 {
+			timer := time.NewTimer(apsDialRetryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return err
+			case <-timer.C:
+			}
+		}
+		secure, err = c.dialCourierTLS(ctx)
+	}
+	if err != nil {
+		return err
 	}
 	c.connection = secure
 	if err := c.authenticate(ctx); err != nil {

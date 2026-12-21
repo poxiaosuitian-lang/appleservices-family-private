@@ -2,6 +2,7 @@ package gsa
 
 import (
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
@@ -320,6 +321,20 @@ func decryptSPD(sessionKey, spd []byte) (map[string]any, error) {
 	return decoded, nil
 }
 
+var gsaInitRetryDelays = []time.Duration{500 * time.Millisecond, time.Second}
+
+func isRetryableInitTransportError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var invalid *invalidResponseError
+	var auth *AuthenticationError
+	if errors.As(err, &invalid) || errors.As(err, &auth) {
+		return false
+	}
+	return strings.HasPrefix(err.Error(), "gsa: request failed:")
+}
+
 func (c *Client) Login(username, password string) (*LoginResult, error) {
 	c.requestID = strings.ToUpper(uuid.New())
 	c.smsPhoneID = 0
@@ -337,13 +352,26 @@ func (c *Client) Login(username, password string) (*LoginResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	initResp, err := c.doRequest(map[string]any{
+	// Retry pre-credential SRP init only on pure transport drops (e.g. a
+	// residential proxy closing a socket with EOF) before any password proof
+	// is derived or sent. Never retry complete or any HTTP/GSA response.
+	initReq := map[string]any{
 		"cpd": initCPD,
 		"A2k": client.PublicA().Bytes(),
 		"ps":  []string{"s2k", "s2k_fo"},
 		"u":   username,
 		"o":   "init",
-	})
+	}
+	initResp, err := c.doRequest(initReq)
+	for _, wait := range gsaInitRetryDelays {
+		if !isRetryableInitTransportError(err) {
+			break
+		}
+		if wait > 0 {
+			time.Sleep(wait)
+		}
+		initResp, err = c.doRequest(initReq)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("gsa: init request: %w", err)
 	}
