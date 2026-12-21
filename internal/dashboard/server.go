@@ -1443,6 +1443,8 @@ func lastProcessError(path string) string {
 			return "Apple 已保存会话失效，请输入当前账号密码重新连接"
 		case strings.Contains(line, "ec=-22406") && strings.Contains(line, "correct password"):
 			return "Apple 拒绝了当前密码，请确认使用的是这个账号的最新密码，并关闭密码管理器的旧自动填充"
+		case strings.Contains(line, "fetch boot_args page: status 206") && strings.Contains(line, "trustedPhones=0"):
+			return "Apple 提示该账号暂无受信任设备且未返回可用受信任手机号（HTTP 206），请先在 Apple 官网核对受信任手机号或 2FA 设置"
 		case strings.Contains(line, "ec=-22981") && strings.Contains(line, "tooManyCodesSent=true"):
 			if strings.Contains(line, "noTrustedDevices=true") {
 				return "Apple 已限制该账号继续发送短信验证码，且没有可用受信任设备；请停止重试，等待 Apple 解除限制后再连接"

@@ -30,6 +30,9 @@ type SecondFactorError struct {
 	TooManyCodesValidated bool
 	SecurityCodeLocked    bool
 	NoTrustedDevices      bool
+	TrustedPhoneCount     int
+	AuthType              string
+	NeedsRepair           bool
 }
 
 func (e *SecondFactorError) Error() string {
@@ -49,13 +52,39 @@ func (e *SecondFactorError) Error() string {
 	if e.NoTrustedDevices {
 		message += "; noTrustedDevices=true"
 	}
+	if e.AuthType != "" {
+		message += "; authType=" + e.AuthType
+	}
+	if e.NeedsRepair {
+		message += "; needsRepair=true"
+	}
+	if e.HTTPStatus == 206 && e.TrustedPhoneCount == 0 {
+		message += "; trustedPhones=0"
+	}
 	return message
+}
+
+func safeSecondFactorAuthType(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "hsa2", "hsa", "sa", "non-sa":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return ""
+	}
 }
 
 func secondFactorResponseError(operation string, status int, body []byte) error {
 	var details struct {
-		NoTrustedDevices bool `json:"noTrustedDevices"`
-		SecurityCode     struct {
+		NoTrustedDevices     bool            `json:"noTrustedDevices"`
+		AuthType             string          `json:"authType"`
+		TrustedPhoneNumbers  []phoneNumberID `json:"trustedPhoneNumbers"`
+		RepairPhoneNumberURL string          `json:"repairPhoneNumberUrl"`
+		Direct               struct {
+			PhoneNumberVerification struct {
+				TrustedPhoneNumbers []phoneNumberID `json:"trustedPhoneNumbers"`
+			} `json:"phoneNumberVerification"`
+		} `json:"direct"`
+		SecurityCode struct {
 			TooManyCodesSent      bool `json:"tooManyCodesSent"`
 			TooManyCodesValidated bool `json:"tooManyCodesValidated"`
 			SecurityCodeLocked    bool `json:"securityCodeLocked"`
@@ -70,11 +99,18 @@ func secondFactorResponseError(operation string, status int, body []byte) error 
 	if json.Unmarshal(body, &details) != nil {
 		return &SecondFactorError{Operation: operation, HTTPStatus: status}
 	}
+	phoneCount := len(details.TrustedPhoneNumbers)
+	if phoneCount == 0 {
+		phoneCount = len(details.Direct.PhoneNumberVerification.TrustedPhoneNumbers)
+	}
 	result := &SecondFactorError{Operation: operation, HTTPStatus: status,
 		TooManyCodesSent:      details.SecurityCode.TooManyCodesSent,
 		TooManyCodesValidated: details.SecurityCode.TooManyCodesValidated,
 		SecurityCodeLocked:    details.SecurityCode.SecurityCodeLocked,
-		NoTrustedDevices:      details.NoTrustedDevices}
+		NoTrustedDevices:      details.NoTrustedDevices,
+		TrustedPhoneCount:     phoneCount,
+		AuthType:              safeSecondFactorAuthType(details.AuthType),
+		NeedsRepair:           strings.TrimSpace(details.RepairPhoneNumberURL) != ""}
 	if len(details.ServiceErrors) > 0 {
 		result.Code, _ = strconv.ParseInt(strings.Trim(string(details.ServiceErrors[0].Code), "\""), 10, 64)
 	}
@@ -247,12 +283,13 @@ var bootArgsScriptRe = regexp.MustCompile(`(?is)<script\b[^>]*\bclass\s*=\s*["']
 
 type bootArgs struct {
 	TrustedPhoneNumbers []phoneNumberID `json:"trustedPhoneNumbers"`
+	TrustedPhoneNumber  phoneNumberID   `json:"trustedPhoneNumber"`
+	PhoneNumber         phoneNumberID   `json:"phoneNumber"`
 	Direct              struct {
 		PhoneNumberVerification struct {
 			TrustedPhoneNumbers []phoneNumberID `json:"trustedPhoneNumbers"`
-			TrustedPhoneNumber  struct {
-				ID int `json:"id"`
-			} `json:"trustedPhoneNumber"`
+			TrustedPhoneNumber  phoneNumberID   `json:"trustedPhoneNumber"`
+			PhoneNumber         phoneNumberID   `json:"phoneNumber"`
 		} `json:"phoneNumberVerification"`
 	} `json:"direct"`
 }
@@ -273,6 +310,9 @@ func (c *Client) fetchTrustedPhoneID(dsid, idmsToken string) (int, error) {
 		http.CookieJar(c.cookieJar),
 		http.Timeout(twoFactorRequestTimeout),
 	)
+	// github.com/Laky-64/http returns an error for any status outside
+	// {200, 201, 204}, including Apple's HTTP 206 no-trusted-devices metadata
+	// response. Inspect result.StatusCode before failing on err.
 	if err != nil && (result == nil || result.StatusCode == 200 || result.StatusCode == 201) {
 		return 0, fmt.Errorf("gsa: fetch boot_args page: %w", err)
 	}
@@ -282,12 +322,19 @@ func (c *Client) fetchTrustedPhoneID(dsid, idmsToken string) (int, error) {
 	if err := traceTwoFactorResponse("phone-metadata", result.StatusCode, result.Headers, result.Body); err != nil {
 		return 0, err
 	}
-	if result.StatusCode != 200 && result.StatusCode != 201 {
+	if result.StatusCode != 200 && result.StatusCode != 201 && result.StatusCode != 206 {
 		return 0, secondFactorResponseError("fetch boot_args page", result.StatusCode, result.Body)
 	}
 	c.smsCodeAlreadySent = result.StatusCode == 201
 
-	return parseTrustedPhoneID(result.Body)
+	phoneID, parseErr := parseTrustedPhoneID(result.Body)
+	if parseErr != nil {
+		if result.StatusCode == 206 {
+			return 0, secondFactorResponseError("fetch boot_args page", result.StatusCode, result.Body)
+		}
+		return 0, parseErr
+	}
+	return phoneID, nil
 }
 
 func parseTrustedPhoneID(body []byte) (int, error) {
@@ -301,9 +348,15 @@ func parseTrustedPhoneID(body []byte) (int, error) {
 			return 0, fmt.Errorf("gsa: decode boot_args: %w", err)
 		}
 	}
-	id := args.Direct.PhoneNumberVerification.TrustedPhoneNumber.ID
-	if id > 0 {
-		return id, nil
+	for _, id := range []int{
+		args.Direct.PhoneNumberVerification.TrustedPhoneNumber.ID,
+		args.Direct.PhoneNumberVerification.PhoneNumber.ID,
+		args.TrustedPhoneNumber.ID,
+		args.PhoneNumber.ID,
+	} {
+		if id > 0 {
+			return id, nil
+		}
 	}
 	for _, phone := range args.TrustedPhoneNumbers {
 		if phone.ID > 0 {
@@ -361,18 +414,16 @@ func (c *Client) RequestSMSCodeForPhone(dsid, idmsToken string, phoneID int) err
 		if traceErr := traceTwoFactorResponse("sms-request", result.StatusCode, result.Headers, result.Body); traceErr != nil {
 			return traceErr
 		}
-		if result.StatusCode < 200 || result.StatusCode >= 300 {
-			return secondFactorResponseError("request sms code", result.StatusCode, result.Body)
+		if result.StatusCode >= 200 && result.StatusCode < 300 {
+			c.smsPhoneID = phoneID
+			return nil
 		}
+		return secondFactorResponseError("request sms code", result.StatusCode, result.Body)
 	}
 	if err != nil {
 		return fmt.Errorf("gsa: request sms code: %w", err)
 	}
-	if result.StatusCode < 200 || result.StatusCode >= 300 {
-		return fmt.Errorf("gsa: request sms code: status %d", result.StatusCode)
-	}
-	c.smsPhoneID = phoneID
-	return nil
+	return errors.New("gsa: request sms code: no response")
 }
 
 func (c *Client) SubmitSMSCode(dsid, idmsToken, code string) error {
@@ -409,12 +460,15 @@ func (c *Client) SubmitSMSCode(dsid, idmsToken, code string) error {
 		http.CookieJar(c.cookieJar),
 		http.Timeout(twoFactorRequestTimeout),
 	)
+	if result != nil && result.StatusCode >= 200 && result.StatusCode < 300 {
+		c.collectVerifiedTokens(result.Headers)
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("gsa: submit sms code: %w", err)
 	}
-	if result.StatusCode < 200 || result.StatusCode >= 300 {
-		return fmt.Errorf("gsa: submit sms code: status %d", result.StatusCode)
+	if result == nil {
+		return errors.New("gsa: submit sms code: no response")
 	}
-	c.collectVerifiedTokens(result.Headers)
-	return nil
+	return fmt.Errorf("gsa: submit sms code: status %d", result.StatusCode)
 }

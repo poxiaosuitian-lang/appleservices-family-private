@@ -363,3 +363,56 @@ func TestGrandSlamRetriesPreCredentialInitTransportDropAndNeverRetriesComplete(t
 		}
 	})
 }
+
+func TestSMSRequestHandlesHTTP206NoTrustedDevicesResponse(t *testing.T) {
+	t.Run("parses-phone-id-from-206-and-requests-sms", func(t *testing.T) {
+		c := NewClient(headerProvider{})
+		getCalls, putCalls := 0, 0
+		c.transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch {
+			case r.Method == "GET" && r.URL.Path == "/auth":
+				getCalls++
+				return &http.Response{
+					StatusCode: 206,
+					Header:     http.Header{},
+					Body:       io.NopCloser(strings.NewReader(`{"noTrustedDevices":true,"trustedPhoneNumbers":[{"id":2}]}`)),
+				}, nil
+			case r.Method == "PUT" && r.URL.Path == "/auth/verify/phone":
+				putCalls++
+				body, _ := io.ReadAll(r.Body)
+				if !bytes.Contains(body, []byte(`"id":2`)) {
+					t.Errorf("PUT /auth/verify/phone sent wrong phone id: %s", body)
+				}
+				return &http.Response{StatusCode: 206, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+			default:
+				t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+				return nil, nil
+			}
+		})
+		if err := c.RequestSMSCode("test-adsid", "test-idms"); err != nil {
+			t.Fatalf("RequestSMSCode failed on HTTP 206 with trusted phone: %v", err)
+		}
+		if getCalls != 1 || putCalls != 1 {
+			t.Fatalf("unexpected calls: get=%d put=%d", getCalls, putCalls)
+		}
+	})
+
+	t.Run("reports-safe-error-when-206-has-no-trusted-phones", func(t *testing.T) {
+		c := NewClient(headerProvider{})
+		c.transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: 206,
+				Header:     http.Header{},
+				Body:       io.NopCloser(strings.NewReader(`{"noTrustedDevices":true,"authType":"hsa2","trustedPhoneNumbers":[],"private":"secret-value"}`)),
+			}, nil
+		})
+		err := c.RequestSMSCode("test-adsid", "test-idms")
+		var sfErr *SecondFactorError
+		if !errors.As(err, &sfErr) || sfErr.HTTPStatus != 206 || !sfErr.NoTrustedDevices || sfErr.TrustedPhoneCount != 0 || sfErr.AuthType != "hsa2" {
+			t.Fatalf("unexpected 206 no-phone error: %v", err)
+		}
+		if !strings.Contains(err.Error(), "trustedPhones=0") || strings.Contains(err.Error(), "secret-value") {
+			t.Fatalf("error string malformed or leaked private field: %q", err.Error())
+		}
+	})
+}
