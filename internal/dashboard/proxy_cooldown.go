@@ -543,6 +543,20 @@ func (s *Server) maybeRotateProxyForAccountFailure(ctx context.Context, account 
 	return s.rotateGlobalProxyOnFailure(ctx, reason)
 }
 
+func (s *Server) allowProxyRotationRestart(account *Account) bool {
+	if account == nil || account.ID == "" {
+		return false
+	}
+	now := s.proxyNow()
+	if prev, ok := s.proxyRestartAt.Load(account.ID); ok {
+		if ts, ok := prev.(time.Time); ok && now.Sub(ts) < 5*time.Minute {
+			return false
+		}
+	}
+	s.proxyRestartAt.Store(account.ID, now)
+	return true
+}
+
 func (s *Server) observeProxiedWorkerStatus(account *Account, status Status) {
 	if account == nil || !hasOnboardingProxy(account.Dir, account.AppleID) || s.effectiveGlobalProxy() == "" {
 		return

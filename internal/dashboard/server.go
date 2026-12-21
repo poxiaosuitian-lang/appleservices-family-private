@@ -67,6 +67,7 @@ type Server struct {
 	proxyRotateMu     sync.Mutex
 	lastProxyRotateAt time.Time
 	proxyFailureSeen  sync.Map
+	proxyRestartAt    sync.Map
 	probeProxyIP      func(context.Context, string) (proxyProbeInfo, error)
 	nowFunc           func() time.Time
 	proxyCooldownTTL  time.Duration
@@ -1410,7 +1411,14 @@ func (s *Server) startInModeInternal(ctx context.Context, dir string, creds cred
 				rotCtx, rotCancel := context.WithTimeout(context.Background(), 30*time.Second)
 				rot := s.maybeRotateProxyForAccountFailure(rotCtx, account, reason)
 				rotCancel()
-				if rot.Message != "" {
+				if rot.Rotated && resume && account != nil && !s.accountBlockedFromAutoResume(account) && savedLoginReady(account.Dir, account.AppleID) && s.allowProxyRotationRestart(account) {
+					s.setMessage(account, rot.Message+"，正在使用新代理 IP 自动重试连接…")
+					restarted := s.startSavedAccount(context.Background(), account)
+					if restarted.OK {
+						return
+					}
+					message = "已切换新代理 IP，但自动重试未完成：" + restarted.Message
+				} else if rot.Message != "" {
 					message += "（" + rot.Message + "）"
 				}
 			}
@@ -1453,6 +1461,8 @@ func lastProcessError(path string) string {
 			return "连接 Apple 握手超时（代理线路延迟较高），请稍后重新连接"
 		case strings.Contains(line, "gsa: init request: gsa: request failed:"):
 			return "连接 Apple 登录服务器中断（代理线路不稳定），请重试重新连接"
+		case strings.Contains(line, "gsa: account-device request transport failed"):
+			return "读取设备列表连接中断（代理线路不稳定），请重试重新连接"
 		case strings.Contains(line, "gsa: no usable response"):
 			return "未收到有效的登录结果，已停止重试"
 		case strings.Contains(line, "saved login session cannot be restored"), strings.Contains(line, "saved device session was not accepted"), strings.Contains(line, "saved iCloud session was not accepted"), strings.Contains(line, "saved login session is incomplete"):

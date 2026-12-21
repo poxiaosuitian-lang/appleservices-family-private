@@ -193,6 +193,21 @@ func TestProxyFailureClassifiersAndDirectAccountIsolation(t *testing.T) {
 	if res := srv.maybeRotateProxyForAccountFailure(context.Background(), &Account{ID: "01-account", AppleID: "a@example.test", Dir: acctDir}, "gsa-503"); res.Rotated {
 		t.Fatal("direct account rotated proxy")
 	}
+
+	// Automatic restart after proxy rotation is bounded to once per 5 minutes per account.
+	now := time.Date(2026, 12, 22, 3, 45, 0, 0, time.UTC)
+	srv.nowFunc = func() time.Time { return now }
+	proxied := &Account{ID: "06-account", AppleID: "b@example.test"}
+	if !srv.allowProxyRotationRestart(proxied) {
+		t.Fatal("first proxy rotation restart should be allowed")
+	}
+	if srv.allowProxyRotationRestart(proxied) {
+		t.Fatal("immediate second proxy rotation restart must be suppressed")
+	}
+	now = now.Add(6 * time.Minute)
+	if !srv.allowProxyRotationRestart(proxied) {
+		t.Fatal("proxy rotation restart should be allowed again after 5m cooldown")
+	}
 }
 
 func TestServeGlobalProxyRotateEndpoint(t *testing.T) {
