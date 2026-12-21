@@ -390,3 +390,79 @@ func TestWebAuthPost2FARecoversFromIdleDropTrustAndSetupTransportDrops(t *testin
 		t.Fatalf("Reserve() replayed POST or leaked URL: err=%v calls=%d", err, reserveCalls)
 	}
 }
+
+func TestWebAuthRetriesTransientSRPInit900007Once(t *testing.T) {
+	oldDelay := webSRPInitRetryDelay
+	webSRPInitRetryDelay = 5 * time.Millisecond
+	defer func() { webSRPInitRetryDelay = oldDelay }()
+
+	t.Run("retries-900007-once-before-password-proof", func(t *testing.T) {
+		var authorizes, federates, inits, completes int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/auth/authorize/signin":
+				authorizes++
+				w.Header().Set("scnt", "ctx-"+strings.Repeat("a", authorizes))
+				w.Write([]byte(`{}`))
+			case "/auth/federate":
+				federates++
+				w.Write([]byte(`{}`))
+			case "/auth/signin/init":
+				inits++
+				if inits == 1 {
+					w.WriteHeader(http.StatusBadRequest)
+					w.Write([]byte(`{"serviceErrors":[{"code":"-900007","message":"Temporary error"}]}`))
+					return
+				}
+				var req struct{ A string }
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				A, _ := base64.StdEncoding.DecodeString(req.A)
+				salt, B, _, _ := webServerProofs("s2k", new(big.Int).SetBytes(A))
+				json.NewEncoder(w).Encode(map[string]any{"iteration": 1000, "salt": base64.StdEncoding.EncodeToString(salt), "b": base64.StdEncoding.EncodeToString(B), "c": "synthetic-challenge", "protocol": "s2k"})
+			case "/auth/signin/complete":
+				completes++
+				http.Error(w, `{"serviceErrors":[{"code":"-20101"}]}`, http.StatusUnauthorized)
+			default:
+				http.Error(w, "", 404)
+			}
+		}))
+		defer server.Close()
+
+		c := &HideMyEmailClient{appleID: "owner@example.test", serviceName: "mccgateway", authBase: server.URL + "/auth", sessionPath: filepath.Join(t.TempDir(), "session.json")}
+		err := c.Authenticate(context.Background(), "synthetic-password", nil)
+		if err == nil {
+			t.Fatal("expected controlled 401 stop on /signin/complete")
+		}
+		if authorizes != 2 || federates != 2 || inits != 2 || completes != 1 {
+			t.Fatalf("unexpected counts: authorizes=%d federates=%d inits=%d completes=%d", authorizes, federates, inits, completes)
+		}
+	})
+
+	t.Run("does-not-retry-other-400-codes", func(t *testing.T) {
+		var inits int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/auth/authorize/signin", "/auth/federate":
+				w.Write([]byte(`{}`))
+			case "/auth/signin/init":
+				inits++
+				w.WriteHeader(http.StatusBadRequest)
+				w.Write([]byte(`{"serviceErrors":[{"code":"-20101"}]}`))
+			default:
+				http.Error(w, "", 404)
+			}
+		}))
+		defer server.Close()
+
+		c := &HideMyEmailClient{appleID: "owner@example.test", serviceName: "mccgateway", authBase: server.URL + "/auth", sessionPath: filepath.Join(t.TempDir(), "session.json")}
+		err := c.Authenticate(context.Background(), "synthetic-password", nil)
+		if err == nil || !strings.Contains(err.Error(), "代码 -20101") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if inits != 1 {
+			t.Fatalf("non-900007 400 retried: %d attempts", inits)
+		}
+	})
+}

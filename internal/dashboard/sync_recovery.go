@@ -471,6 +471,11 @@ func (s *Server) handleRecoveryJob(ctx context.Context, p syncProfile, job hmesy
 		outcome = "verification_required"
 		return outcome
 	}
+	if reason, rotate := isProxyActionFailure(action.Action, result); rotate {
+		rotCtx, rotCancel := context.WithTimeout(ctx, 30*time.Second)
+		_ = s.maybeRotateProxyForAccountFailure(rotCtx, account, reason)
+		rotCancel()
+	}
 	return "failed"
 }
 

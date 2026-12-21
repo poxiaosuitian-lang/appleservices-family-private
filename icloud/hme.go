@@ -369,41 +369,64 @@ func (c *HideMyEmailClient) AcceptPendingTerms(ctx context.Context) error {
 	return c.saveSession()
 }
 
+var webSRPInitRetryDelay = 4 * time.Second
+
 func (c *HideMyEmailClient) authenticate(ctx context.Context, password string, codeProvider func(context.Context) (string, error), acceptTerms bool) error {
 	if password == "" {
 		return errors.New("hide my email web login requires the current account password")
 	}
-	c.resetHTTP()
-	state := &hmeAuthState{frameID: "auth-" + randomHex(16), clientID: hmeOAuthClient}
-	query := url.Values{"frame_id": {state.frameID}, "language": {"en_US"}, "skVersion": {"7"}, "iframeId": {state.frameID}, "client_id": {state.clientID}, "redirect_uri": {"https://www.icloud.com"}, "response_type": {"code"}, "response_mode": {"web_message"}, "state": {state.frameID}, "authVersion": {"latest"}}
-	startHeaders := make(http.Header)
-	startHeaders.Set("Accept", "*/*")
-	startHeaders.Set("User-Agent", hmeWebUserAgent)
-	response, _, err := c.preAuthRequest(ctx, state, http.MethodGet, c.authBase+"/authorize/signin?"+query.Encode(), nil, startHeaders)
-	if err != nil {
-		return fmt.Errorf("Apple web authentication could not be initialized (%s)", netdiag.Kind(err))
-	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return errors.New("Apple web authentication could not be initialized")
-	}
-
-	federateBody, _ := json.Marshal(map[string]any{"accountName": c.appleID, "rememberMe": true})
-	response, _, err = c.preAuthRequest(ctx, state, http.MethodPost, c.authBase+"/federate?isRememberMeEnabled=true", federateBody, c.authHeaders(state))
-	if err != nil {
-		return fmt.Errorf("Apple web account federation failed (%s)", netdiag.Kind(err))
-	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return errors.New("Apple web account federation failed")
-	}
-
 	params := srp.NewParams()
-	srpClient := srp.NewClient(params, c.appleID)
-	initBody, _ := json.Marshal(map[string]any{"a": base64.StdEncoding.EncodeToString(srpClient.PublicA().Bytes()), "accountName": c.appleID, "protocols": []string{"s2k", "s2k_fo"}})
-	response, initData, err := c.preAuthRequest(ctx, state, http.MethodPost, c.authBase+"/signin/init", initBody, c.authHeaders(state))
-	if err != nil {
-		return fmt.Errorf("Apple web SRP challenge failed (%s)", netdiag.Kind(err))
-	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
+	var (
+		state     *hmeAuthState
+		srpClient *srp.Client
+		initData  []byte
+	)
+	for attempt := 0; attempt < 2; attempt++ {
+		c.resetHTTP()
+		state = &hmeAuthState{frameID: "auth-" + randomHex(16), clientID: hmeOAuthClient}
+		query := url.Values{"frame_id": {state.frameID}, "language": {"en_US"}, "skVersion": {"7"}, "iframeId": {state.frameID}, "client_id": {state.clientID}, "redirect_uri": {"https://www.icloud.com"}, "response_type": {"code"}, "response_mode": {"web_message"}, "state": {state.frameID}, "authVersion": {"latest"}}
+		startHeaders := make(http.Header)
+		startHeaders.Set("Accept", "*/*")
+		startHeaders.Set("User-Agent", hmeWebUserAgent)
+		response, _, err := c.preAuthRequest(ctx, state, http.MethodGet, c.authBase+"/authorize/signin?"+query.Encode(), nil, startHeaders)
+		if err != nil {
+			return fmt.Errorf("Apple web authentication could not be initialized (%s)", netdiag.Kind(err))
+		}
+		if response.StatusCode < 200 || response.StatusCode >= 300 {
+			return errors.New("Apple web authentication could not be initialized")
+		}
+
+		federateBody, _ := json.Marshal(map[string]any{"accountName": c.appleID, "rememberMe": true})
+		response, _, err = c.preAuthRequest(ctx, state, http.MethodPost, c.authBase+"/federate?isRememberMeEnabled=true", federateBody, c.authHeaders(state))
+		if err != nil {
+			return fmt.Errorf("Apple web account federation failed (%s)", netdiag.Kind(err))
+		}
+		if response.StatusCode < 200 || response.StatusCode >= 300 {
+			return errors.New("Apple web account federation failed")
+		}
+
+		srpClient = srp.NewClient(params, c.appleID)
+		initBody, _ := json.Marshal(map[string]any{"a": base64.StdEncoding.EncodeToString(srpClient.PublicA().Bytes()), "accountName": c.appleID, "protocols": []string{"s2k", "s2k_fo"}})
+		response, initData, err = c.preAuthRequest(ctx, state, http.MethodPost, c.authBase+"/signin/init", initBody, c.authHeaders(state))
+		if err != nil {
+			return fmt.Errorf("Apple web SRP challenge failed (%s)", netdiag.Kind(err))
+		}
+		if response.StatusCode >= 200 && response.StatusCode < 300 {
+			break
+		}
+		// Apple occasionally rejects pre-credential /signin/init with HTTP 400 / -900007
+		// during rapid multi-account recovery bursts. No password proof has been sent yet,
+		// so a single fresh pre-auth retry after a calm pause is safe.
+		if attempt == 0 && isTransientWebSRPInitError(response.StatusCode, initData) {
+			timer := time.NewTimer(webSRPInitRetryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+			continue
+		}
 		return fmt.Errorf("SRP init: %w", primaryMailLoginError(response.StatusCode, initData))
 	}
 	var challenge struct {

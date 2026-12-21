@@ -518,10 +518,13 @@ func isProxyActionFailure(action string, res control.Result) (string, bool) {
 		return "action-429-" + action, true
 	case strings.Contains(msg, "ec=-22421"), strings.Contains(msg, "ec=-22406"):
 		return "action-gsa-ratelimit-" + action, true
+	case (action == "hme-server-web-recover" || action == "hme-server-sync") && strings.Contains(msg, "代码 -900007"):
+		return "action-web-init-900007-" + action, true
 	case strings.Contains(msg, "ephemeral FamilyKit authentication failed"):
 		return "action-family-auth", true
 	case strings.Contains(msg, "TLS handshake timeout"), strings.Contains(msg, "request failed"),
 		strings.Contains(msg, "transport failed"), strings.Contains(msg, "握手超时"),
+		strings.Contains(msg, "网络连接中断"), strings.Contains(msg, "请求超时"),
 		strings.Contains(msg, "登录服务器中断"), strings.Contains(msg, "NAC HTTP 5"),
 		strings.Contains(msg, "NAC verified TLS request failed"), strings.Contains(msg, "context deadline exceeded"),
 		strings.Contains(msg, "i/o timeout"), strings.Contains(msg, "EOF"), strings.Contains(lower, "connection reset"):

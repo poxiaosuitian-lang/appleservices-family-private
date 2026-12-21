@@ -18,6 +18,26 @@ import (
 var ErrPrimaryMailAuthentication = errors.New("iCloud 邮箱需要网页会话验证，请重新连接账号或在 iCloud.com/mail 完成验证")
 var ErrPrimaryMailUnconfirmed = errors.New("邮箱创建结果尚未确认；已暂停重复创建，请稍后检查邮箱状态")
 
+func isTransientWebSRPInitError(status int, data []byte) bool {
+	if status != http.StatusBadRequest {
+		return false
+	}
+	var result struct {
+		ServiceErrors []struct {
+			Code string `json:"code"`
+		} `json:"serviceErrors"`
+	}
+	if json.Unmarshal(data, &result) != nil {
+		return false
+	}
+	for _, item := range result.ServiceErrors {
+		if strings.TrimSpace(item.Code) == "-900007" {
+			return true
+		}
+	}
+	return false
+}
+
 func primaryMailLoginError(status int, data []byte) error {
 	var result struct {
 		AuthType      string `json:"authType"`

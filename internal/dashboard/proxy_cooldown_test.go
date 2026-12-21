@@ -172,6 +172,15 @@ func TestProxyFailureClassifiersAndDirectAccountIsolation(t *testing.T) {
 	if _, ok := isProxyActionFailure("activation-plan", control.Result{Message: "未能重新验证 Apple 登录，已停止本次激活（gsa: init request, request failed, TLS handshake timeout）"}); !ok {
 		t.Fatal("activation TLS timeout should trigger proxy rotation")
 	}
+	if _, ok := isProxyActionFailure("hme-server-web-recover", control.Result{Message: "本机 iCloud 网页会话尚未通过验证：SRP init: Apple 网页登录未完成（HTTP 400，代码 -900007）；请在 iCloud.com/mail 核实账号验证要求后重新连接"}); !ok {
+		t.Fatal("web recovery -900007 should trigger proxy rotation")
+	}
+	if _, ok := isProxyActionFailure("hme-server-web-recover", control.Result{Message: "本机 iCloud 网页会话尚未通过验证：网络连接中断（eof）"}); !ok {
+		t.Fatal("web recovery network drop should trigger proxy rotation")
+	}
+	if _, ok := isProxyActionFailure("hme-server-web-recover", control.Result{Message: "Apple 要求人工验证，请输入验证码"}); ok {
+		t.Fatal("verification prompt must not rotate proxy")
+	}
 
 	// Direct account (no onboarding-proxy.json) must never trigger rotation.
 	srv := &Server{config: Config{Dir: dir}, token: "tok"}
