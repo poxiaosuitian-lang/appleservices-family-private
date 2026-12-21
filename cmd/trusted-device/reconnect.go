@@ -413,22 +413,38 @@ func (r *renewalRetry) stop() {
 	*r = renewalRetry{}
 }
 
+// Bounded exponential backoff delays for transient renewal failures (e.g. Apple
+// GSA HTTP 503 outages or transport drops). Covers ~33.5 minutes of upstream
+// instability calmly without tight polling, before pausing until the next
+// regular refresh interval.
+var renewalRetryDelays = []time.Duration{
+	30 * time.Second,
+	time.Minute,
+	2 * time.Minute,
+	5 * time.Minute,
+	10 * time.Minute,
+	15 * time.Minute,
+}
+
+// Calm bounded cooldowns for GSA rate limits (-22406 / -22421) and transient
+// mobileme status=1 refusals: 2m, then 10m, then stop until next regular tick.
+var calmRetryDelays = []time.Duration{
+	2 * time.Minute,
+	10 * time.Minute,
+}
+
 func (r *renewalRetry) schedule() {
 	if r.timer != nil {
 		r.timer.Stop()
-	}
-	if r.delay >= 2*time.Minute {
-		// Three short read retries per normal maintenance interval. A long
-		// outage must not leave every worker polling every few minutes.
 		r.timer = nil
-		return
 	}
-	if r.delay == 0 {
-		r.delay = 30 * time.Second
-	} else {
-		r.delay *= 2
+	for _, next := range renewalRetryDelays {
+		if next > r.delay {
+			r.delay = next
+			r.timer = time.NewTimer(r.delay)
+			return
+		}
 	}
-	r.timer = time.NewTimer(r.delay)
 }
 
 func (r *renewalRetry) onPushRestored() bool {
@@ -460,16 +476,19 @@ func (r *renewalRetry) schedulePostPush(delay time.Duration) bool {
 
 func (r *renewalRetry) afterFailure(err error) {
 	if isCalmBackoffFailure(err) {
-		// Give GSA rate limiting or transient mobileme status=1 refusals a single
-		// calm 2-minute cooldown rather than rapid 30s retries or push replays.
+		// Give GSA rate limiting or transient mobileme status=1 refusals calm
+		// bounded cooldowns (2m, then 10m) rather than rapid 30s retries or push replays.
 		r.interrupted = false
 		if r.timer != nil {
 			r.timer.Stop()
 			r.timer = nil
 		}
-		if r.delay < 2*time.Minute {
-			r.delay = 2 * time.Minute
-			r.timer = time.NewTimer(r.delay)
+		for _, next := range calmRetryDelays {
+			if next > r.delay {
+				r.delay = next
+				r.timer = time.NewTimer(r.delay)
+				return
+			}
 		}
 		return
 	}

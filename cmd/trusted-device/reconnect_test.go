@@ -156,7 +156,7 @@ func TestRenewalRetryIsInactiveUntilFailureAndStopsAfterRecovery(t *testing.T) {
 	if retry.channel() != nil {
 		t.Fatal("healthy session has a retry timer")
 	}
-	for _, want := range []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute} {
+	for _, want := range renewalRetryDelays {
 		retry.afterFailure(io.EOF)
 		if retry.delay != want || retry.channel() == nil {
 			t.Fatal("incorrect retry backoff")
@@ -164,7 +164,7 @@ func TestRenewalRetryIsInactiveUntilFailureAndStopsAfterRecovery(t *testing.T) {
 	}
 	retry.afterFailure(io.EOF)
 	if retry.channel() != nil {
-		t.Fatal("long outage kept polling after three retries")
+		t.Fatal("long outage kept polling after bounded retries")
 	}
 	retry.stop()
 	if retry.channel() != nil || retry.delay != 0 || retry.onPushRestored() {
@@ -214,7 +214,7 @@ func TestOutageThenPushThenSessionRejection(t *testing.T) {
 		for range 2 {
 			retry.stop()
 			run(renewNormally)
-			for range 3 {
+			for range len(renewalRetryDelays) {
 				if retry.channel() == nil {
 					t.Fatal("interrupted check was not retried")
 				}
@@ -232,7 +232,8 @@ func TestOutageThenPushThenSessionRejection(t *testing.T) {
 			session.quotaErr = &icloud.StorageError{HTTPStatus: 401}
 		}
 		err := run(checkSessionOnly)
-		if err == nil || errors.Is(err, errDeviceSessionExpired) != deviceOnly || reads != 9 || passwords != 0 || session.registered != 0 || retry.onPushRestored() || retry.channel() != nil {
+		wantReads := 2*(1+len(renewalRetryDelays)) + 1
+		if err == nil || errors.Is(err, errDeviceSessionExpired) != deviceOnly || reads != wantReads || passwords != 0 || session.registered != 0 || retry.onPushRestored() || retry.channel() != nil {
 			t.Fatal("push recovery initiated a login, scheduled a replay or lost the session state")
 		}
 		err = run(renewNormally)
@@ -742,14 +743,14 @@ func TestPostPushRecoveryStaggersAndAllowsFinishingInterruptedRenewal(t *testing
 		}
 	}
 
-	// Simulate a long outage that exhausts all 3 short retries before push returns.
+	// Simulate a long outage that exhausts all bounded retries before push returns.
 	var retry renewalRetry
 	defer retry.stop()
-	for range 4 {
+	for range len(renewalRetryDelays) + 1 {
 		retry.afterFailure(io.EOF)
 	}
 	if retry.channel() != nil {
-		t.Fatal("expected retry timer to stop after exhausting short retries")
+		t.Fatal("expected retry timer to stop after exhausting bounded retries")
 	}
 	if !retry.schedulePostPush(15 * time.Second) {
 		t.Fatal("schedulePostPush did not arm recovery after long outage")
@@ -819,12 +820,16 @@ func TestTransientGSARateLimitAllowsCalmRetryWithoutPermanentBlock(t *testing.T)
 	}
 	retry.afterFailure(err)
 	if retry.channel() == nil || retry.delay != 2*time.Minute || retry.onPushRestored() {
-		t.Fatalf("GSA -22406 did not schedule a single calm 2m retry: delay=%v chan=%v", retry.delay, retry.channel())
+		t.Fatalf("GSA -22406 did not schedule initial calm 2m retry: delay=%v chan=%v", retry.delay, retry.channel())
 	}
-	// A second consecutive -22406 stops short retries instead of looping.
+	// A second consecutive -22406 backs off calmly to 10m, then stops instead of looping.
+	retry.afterFailure(rateErr)
+	if retry.channel() == nil || retry.delay != 10*time.Minute || retry.onPushRestored() {
+		t.Fatalf("second GSA -22406 did not back off to 10m: delay=%v chan=%v", retry.delay, retry.channel())
+	}
 	retry.afterFailure(rateErr)
 	if retry.channel() != nil {
-		t.Fatal("consecutive GSA -22406 kept scheduling short retries")
+		t.Fatal("consecutive GSA -22406 kept scheduling retries after 10m cooldown")
 	}
 
 	// Next renewal recovers cleanly once Apple cools down.
@@ -1035,7 +1040,7 @@ func TestHandshake503BacksOffAndStopsInsteadOfLoopingAt30s(t *testing.T) {
 	var retry renewalRetry
 	defer retry.stop()
 	err503 := fakeHTTPStatusError(503)
-	for _, want := range []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute} {
+	for _, want := range []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 5 * time.Minute, 10 * time.Minute, 15 * time.Minute} {
 		retry.afterFailure(err503)
 		if retry.channel() == nil || retry.delay != want || retry.onPushRestored() {
 			t.Fatalf("503 backoff mismatch: delay=%v chan=%v want=%v", retry.delay, retry.channel(), want)
@@ -1043,7 +1048,7 @@ func TestHandshake503BacksOffAndStopsInsteadOfLoopingAt30s(t *testing.T) {
 	}
 	retry.afterFailure(err503)
 	if retry.channel() != nil {
-		t.Fatal("503 kept looping after 3 bounded retries")
+		t.Fatal("503 kept looping after bounded exponential retries")
 	}
 }
 
