@@ -1448,7 +1448,7 @@ func run() (runErr error) {
 			}
 			output, execErr := runFamilyHelper(queryCtx, helper, args, env)
 			if execErr != nil {
-				return control.Result{Message: "家庭操作未完成：" + lastNonEmptyLine(output), Stage: "family-action"}
+				return control.Result{Message: familyActionErrorMessage(action, output), Stage: "family-action"}
 			}
 			if action == "family-add-self" {
 				// The mutation runs under the organizer's identity; return a fresh

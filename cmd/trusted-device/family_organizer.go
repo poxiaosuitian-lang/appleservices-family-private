@@ -3,7 +3,18 @@ package main
 import (
 	"context"
 	"errors"
+	"strings"
 )
+
+func familyActionErrorMessage(action, output string) string {
+	detail := lastNonEmptyLine(output)
+	lower := strings.ToLower(detail)
+	if action == "family-add-self" &&
+		(strings.Contains(lower, "country/region does not match") || strings.Contains(lower, "use itunes in the same")) {
+		return "加入家庭失败：该账号与母号的 iTunes 商店国家/地区不一致；请先在“美区 iTunes”卡片点击开通美区商店，完成后再重新加入家庭"
+	}
+	return "家庭操作未完成：" + detail
+}
 
 type familyHelperRunner func(ctx context.Context, helper string, args, extraEnv []string) (string, error)
 

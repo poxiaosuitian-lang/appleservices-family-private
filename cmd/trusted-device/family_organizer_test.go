@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/Laky-64/appleservices/internal/control"
@@ -74,5 +75,17 @@ func TestEnsureOrganizerFamilyReadyPropagatesCreateFailure(t *testing.T) {
 	}
 	if err := ensureOrganizerFamilyReady(context.Background(), "familyinspect.exe", "state/accounts/01-account", run); err == nil {
 		t.Fatal("createFamily failure was ignored")
+	}
+}
+
+func TestFamilyActionErrorMessageExplainsRegionMismatch(t *testing.T) {
+	raw := "PET-bound pool member addition returned HTTP 422 response-keys=status,status-message status=Country/Region Does Not Match,status-message=To share with your family, you must use iTunes in the same coun\n"
+	got := familyActionErrorMessage("family-add-self", raw)
+	if !strings.Contains(got, "国家/地区不一致") || !strings.Contains(got, "美区 iTunes") {
+		t.Fatalf("unexpected region mismatch message: %q", got)
+	}
+	other := familyActionErrorMessage("family-add-self", "some other failure\n")
+	if other != "家庭操作未完成：some other failure" {
+		t.Fatalf("unexpected generic message: %q", other)
 	}
 }
