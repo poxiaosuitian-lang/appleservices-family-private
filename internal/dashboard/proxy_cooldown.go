@@ -3,6 +3,8 @@ package dashboard
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,7 +25,7 @@ import (
 const (
 	proxyCooldownFileName    = "proxy-ip-cooldown.json"
 	defaultProxyIPCooldown   = 48 * time.Hour
-	maxProxyRotationAttempts = 6
+	maxProxyRotationAttempts = 10
 	proxyRotationDebounce    = 8 * time.Second
 )
 
@@ -295,6 +297,67 @@ func (s *Server) probeProxy(ctx context.Context, rawURL string) (proxyProbeInfo,
 	return probeProxyExitIP(ctx, rawURL)
 }
 
+func (s *Server) checkProxyApple(ctx context.Context, rawURL string) error {
+	if s.verifyProxyApple != nil {
+		return s.verifyProxyApple(ctx, rawURL)
+	}
+	// Keep unit tests that only mock probeProxyIP completely offline.
+	if s.probeProxyIP != nil {
+		return nil
+	}
+	return verifyProxyAppleTLS(ctx, rawURL)
+}
+
+// verifyProxyAppleTLS performs credential-free TLS handshakes to Apple's APS
+// courier (5223) and GSA (443) endpoints through the candidate proxy so exit
+// nodes that reach ipify/ipinfo but drop Apple TLS are rejected immediately.
+func verifyProxyAppleTLS(ctx context.Context, rawURL string) error {
+	parsed, err := gsa.ParseProxyURL(rawURL)
+	if err != nil || parsed == nil {
+		return errors.New("代理地址无效")
+	}
+	transport, err := buildSingleProxyTransport(parsed)
+	if err != nil {
+		return err
+	}
+	defer transport.CloseIdleConnections()
+	if parsed.Scheme != "socks5" && parsed.Scheme != "socks5h" {
+		return nil
+	}
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	pool.AppendCertsFromPEM([]byte(gsa.AppleRootCAPEM))
+	targets := []struct {
+		addr       string
+		serverName string
+		alpn       []string
+	}{
+		{addr: "1-courier.push.apple.com:5223", serverName: "courier.push.apple.com", alpn: []string{"apns-security-v3"}},
+		{addr: "gsa.apple.com:443", serverName: "gsa.apple.com"},
+	}
+	for _, target := range targets {
+		conn, dialErr := transport.DialContext(ctx, "tcp", target.addr)
+		if dialErr != nil {
+			return fmt.Errorf("apple dial %s: %w", target.addr, dialErr)
+		}
+		tlsCfg := &tls.Config{
+			RootCAs:    pool,
+			ServerName: target.serverName,
+			MinVersion: tls.VersionTLS12,
+			NextProtos: target.alpn,
+		}
+		secure := tls.Client(conn, tlsCfg)
+		hsErr := secure.HandshakeContext(ctx)
+		_ = secure.Close()
+		if hsErr != nil {
+			return fmt.Errorf("apple tls %s: %w", target.addr, hsErr)
+		}
+	}
+	return nil
+}
+
 func (s *Server) recordActiveProxyIP(ip string) (int, bool) {
 	trimmed := strings.TrimSpace(ip)
 	now := s.proxyNow()
@@ -382,9 +445,25 @@ func (s *Server) rotateGlobalProxyOnFailure(ctx context.Context, reason string) 
 		info, probeErr := s.probeProxy(probeCtx, candidateURL)
 		cancel()
 		if probeErr == nil && info.IP != "" && info.IP != badIP && !isIPInCooldown(state, info.IP, now) {
-			chosenURL = candidateURL
-			chosenInfo = info
-			break
+			appleCtx, appleCancel := context.WithTimeout(ctx, 10*time.Second)
+			appleErr := s.checkProxyApple(appleCtx, candidateURL)
+			appleCancel()
+			if appleErr == nil {
+				chosenURL = candidateURL
+				chosenInfo = info
+				break
+			}
+			if net.ParseIP(info.IP) != nil {
+				state.Entries[info.IP] = proxyCooldownEntry{
+					IP:           info.IP,
+					Reason:       "apple-tls-probe-failed",
+					CreatedAt:    now,
+					BlockedUntil: now.Add(ttl),
+				}
+				s.proxyMu.Lock()
+				_ = s.saveProxyCooldownLocked(state)
+				s.proxyMu.Unlock()
+			}
 		}
 		if !rotated {
 			break

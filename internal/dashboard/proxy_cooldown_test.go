@@ -274,3 +274,55 @@ func TestServeGlobalProxyRotateEndpoint(t *testing.T) {
 		t.Fatalf("unexpected rotate response: %+v", resp)
 	}
 }
+
+func TestRotateGlobalProxySkipsAndCoolsDownAppleTLSBrokenNodes(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 22, 4, 0, 0, 0, time.UTC)
+	srv := &Server{
+		config:  Config{Dir: dir},
+		token:   "test-token",
+		nowFunc: func() time.Time { return now },
+	}
+	srv.proxyMu.Lock()
+	if err := srv.saveGlobalProxyLocked(globalProxyConfig{
+		Version: 1,
+		Enabled: true,
+		RawURL:  "socks5://acct123-region-US-sid-init0001-t-5:pw@us.1024proxy.io:3000",
+	}); err != nil {
+		srv.proxyMu.Unlock()
+		t.Fatal(err)
+	}
+	srv.proxyMu.Unlock()
+
+	ips := []string{"198.51.100.1", "198.51.100.2", "198.51.100.3", "198.51.100.4"}
+	idx := 0
+	srv.probeProxyIP = func(context.Context, string) (proxyProbeInfo, error) {
+		ip := ips[idx]
+		idx++
+		return proxyProbeInfo{IP: ip, Country: "US"}, nil
+	}
+	appleChecks := 0
+	srv.verifyProxyApple = func(context.Context, string) error {
+		appleChecks++
+		if appleChecks <= 2 {
+			return errors.New("apple tls EOF")
+		}
+		return nil
+	}
+
+	res := srv.rotateGlobalProxyOnFailure(context.Background(), "aps-handshake")
+	if !res.Rotated || res.OldIP != "198.51.100.1" || res.NewIP != "198.51.100.4" {
+		t.Fatalf("expected rotation to skip Apple-TLS-broken nodes and pick .4, got %+v", res)
+	}
+	if res.CooldownCount != 3 {
+		t.Fatalf("expected bad IP + 2 Apple-TLS-broken candidate IPs in 48h cooldown, got %d", res.CooldownCount)
+	}
+	srv.proxyMu.Lock()
+	state, _ := srv.loadProxyCooldownLocked(now)
+	srv.proxyMu.Unlock()
+	for _, blockedIP := range []string{"198.51.100.1", "198.51.100.2", "198.51.100.3"} {
+		if _, ok := state.Entries[blockedIP]; !ok {
+			t.Fatalf("expected %s to be in 48h cooldown, entries=%v", blockedIP, state.Entries)
+		}
+	}
+}

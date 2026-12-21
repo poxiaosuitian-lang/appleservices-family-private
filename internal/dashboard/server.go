@@ -69,6 +69,7 @@ type Server struct {
 	proxyFailureSeen  sync.Map
 	proxyRestartAt    sync.Map
 	probeProxyIP      func(context.Context, string) (proxyProbeInfo, error)
+	verifyProxyApple  func(context.Context, string) error
 	nowFunc           func() time.Time
 	proxyCooldownTTL  time.Duration
 	recoveryStatus    sync.Map
@@ -1408,7 +1409,7 @@ func (s *Server) startInModeInternal(ctx context.Context, dir string, creds cred
 				message += "：" + detail
 			}
 			if reason := proxyFailureReasonFromLog(diagnostic.Name()); reason != "" {
-				rotCtx, rotCancel := context.WithTimeout(context.Background(), 30*time.Second)
+				rotCtx, rotCancel := context.WithTimeout(context.Background(), 60*time.Second)
 				rot := s.maybeRotateProxyForAccountFailure(rotCtx, account, reason)
 				rotCancel()
 				if (rot.Rotated || rot.NewIP != "") && resume && account != nil && !s.accountBlockedFromAutoResume(account) && savedLoginReady(account.Dir, account.AppleID) && s.allowProxyRotationRestart(account) {
