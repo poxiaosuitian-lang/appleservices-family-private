@@ -1411,8 +1411,12 @@ func (s *Server) startInModeInternal(ctx context.Context, dir string, creds cred
 				rotCtx, rotCancel := context.WithTimeout(context.Background(), 30*time.Second)
 				rot := s.maybeRotateProxyForAccountFailure(rotCtx, account, reason)
 				rotCancel()
-				if rot.Rotated && resume && account != nil && !s.accountBlockedFromAutoResume(account) && savedLoginReady(account.Dir, account.AppleID) && s.allowProxyRotationRestart(account) {
-					s.setMessage(account, rot.Message+"，正在使用新代理 IP 自动重试连接…")
+				if (rot.Rotated || rot.NewIP != "") && resume && account != nil && !s.accountBlockedFromAutoResume(account) && savedLoginReady(account.Dir, account.AppleID) && s.allowProxyRotationRestart(account) {
+					msg := rot.Message
+					if msg == "" {
+						msg = "已切换新代理 IP " + rot.NewIP
+					}
+					s.setMessage(account, msg+"，正在使用新代理 IP 自动重试连接…")
 					restarted := s.startSavedAccount(context.Background(), account)
 					if restarted.OK {
 						return

@@ -561,6 +561,12 @@ func (s *Server) observeProxiedWorkerStatus(account *Account, status Status) {
 	if account == nil || !hasOnboardingProxy(account.Dir, account.AppleID) || s.effectiveGlobalProxy() == "" {
 		return
 	}
+	// Ignore stale historical statuses from prior runs (for example a stopped
+	// restricted account from hours/days ago) so restarting the dashboard never
+	// burns the current healthy proxy IP.
+	if status.UpdatedAt.IsZero() || s.proxyNow().Sub(status.UpdatedAt.UTC()) > 2*time.Minute {
+		return
+	}
 	var reason string
 	switch status.State {
 	case "account_inactive", "account_locked", "account_disabled":

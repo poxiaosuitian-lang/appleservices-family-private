@@ -208,6 +208,21 @@ func TestProxyFailureClassifiersAndDirectAccountIsolation(t *testing.T) {
 	if !srv.allowProxyRotationRestart(proxied) {
 		t.Fatal("proxy rotation restart should be allowed again after 5m cooldown")
 	}
+
+	// Historical restricted status (>2m old) must never trigger proxy rotation on startup.
+	proxiedDir := filepath.Join(dir, "08-account")
+	_ = os.MkdirAll(proxiedDir, 0700)
+	_ = os.WriteFile(filepath.Join(proxiedDir, "onboarding-proxy.json"), []byte(`{"active":true}`), 0600)
+	srv.proxyMu.Lock()
+	_ = srv.saveGlobalProxyLocked(globalProxyConfig{Version: 1, Enabled: true, RawURL: "socks5://u-sid-abc123:p@us.1024proxy.io:3000"})
+	srv.proxyMu.Unlock()
+	srv.observeProxiedWorkerStatus(&Account{ID: "08-account", AppleID: "c@example.test", Dir: proxiedDir}, Status{
+		State:     "account_inactive",
+		UpdatedAt: now.Add(-10 * time.Minute),
+	})
+	if _, seen := srv.proxyFailureSeen.Load("08-account"); seen {
+		t.Fatal("stale historical account_inactive status triggered proxy rotation")
+	}
 }
 
 func TestServeGlobalProxyRotateEndpoint(t *testing.T) {
