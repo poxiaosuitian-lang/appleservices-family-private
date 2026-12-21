@@ -25,6 +25,9 @@ func AppleRootTransport() http.RoundTripper {
 	pool.AppendCertsFromPEM([]byte(AppleRootCAPEM))
 	pool.AppendCertsFromPEM([]byte(AppleRootCAG3PEM))
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// Match ApplyGlobalProxy's 25s dial timeout so slow residential proxies
+	// do not fail TLS handshakes at Go's 10s default.
+	transport.TLSHandshakeTimeout = 25 * time.Second
 	transport.Proxy = http.ProxyFromEnvironment
 	if transport.TLSClientConfig == nil {
 		transport.TLSClientConfig = &tls.Config{}

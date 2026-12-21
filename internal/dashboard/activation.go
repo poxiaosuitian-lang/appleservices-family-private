@@ -193,16 +193,39 @@ func activationDelegateSucceeded(output []byte, err error) bool {
 }
 
 var activationDetailPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`gsa:\s*(?:init|complete)\s+request`),
 	regexp.MustCompile(`HTTP\s+\d{1,3}`),
+	regexp.MustCompile(`HTTP\s+status\s+\d{1,3}`),
 	regexp.MustCompile(`ErrorID=[A-Za-z0-9_.-]+`),
 	regexp.MustCompile(`reason-code=[0-9A-Za-z_-]+`),
 	regexp.MustCompile(`status=[0-9-]+`),
+	regexp.MustCompile(`ec=-?\d+`),
 	regexp.MustCompile(`Account limit reached\.?`),
 	regexp.MustCompile(`storage\s+[a-z-]+\s+failed`),
 	regexp.MustCompile(`transport failed`),
+	regexp.MustCompile(`request failed`),
 	regexp.MustCompile(`requires a new 2FA challenge`),
+	regexp.MustCompile(`local trusted code unavailable`),
+	regexp.MustCompile(`still prompted for 2FA`),
+	regexp.MustCompile(`submit trusted-device code:\s*status\s+\d{3}`),
 	regexp.MustCompile(`nativeadi:\s*[A-Za-z0-9 _-]+`),
 	regexp.MustCompile(`context deadline exceeded`),
+	regexp.MustCompile(`TLS handshake timeout`),
+	regexp.MustCompile(`Client\.Timeout`),
+	regexp.MustCompile(`i/o timeout`),
+	regexp.MustCompile(`unexpected EOF`),
+	regexp.MustCompile(`\bEOF\b`),
+	regexp.MustCompile(`connection reset(?: by peer)?`),
+	regexp.MustCompile(`connection refused`),
+	regexp.MustCompile(`forcibly closed`),
+	regexp.MustCompile(`general SOCKS server failure`),
+	regexp.MustCompile(`connection not allowed by ruleset`),
+	regexp.MustCompile(`proxyconnect`),
+	regexp.MustCompile(`socks connect`),
+	regexp.MustCompile(`tls:\s*[A-Za-z0-9 _-]+`),
+	regexp.MustCompile(`x509:\s*[A-Za-z0-9 _-]+`),
+	regexp.MustCompile(`no such host`),
+	regexp.MustCompile(`wsarecv|wsasend`),
 }
 
 func safeActivationDetail(output []byte) string {
@@ -272,7 +295,20 @@ func (p *activationPassword) take() string {
 	return value
 }
 
-func (s *Server) activationPlan(ctx context.Context, account *Account, runDir string, fallback *activationPassword) (*control.ActivationInfo, string, bool, error) {
+func activationRefreshHelperArgs(accountDir, checkpointPath, dumpPath string) []string {
+	return []string{"-dir", accountDir, "-local-trusted-code", "-checkpoint", checkpointPath, "-dump", dumpPath}
+}
+
+func activationDelegateRefreshAuthArgs(checkpointPath string) []string {
+	return []string{"-local-trusted-code", "-checkpoint", checkpointPath}
+}
+
+func activationResumeIsFresh(resumePath string, now time.Time) bool {
+	info, err := os.Stat(resumePath)
+	return err == nil && now.Sub(info.ModTime()) < 2*time.Minute
+}
+
+func (s *Server) activationPlan(ctx context.Context, account *Account, runDir string, fallback *activationPassword, allowFreshResume bool) (*control.ActivationInfo, string, bool, error) {
 	root := s.activationRoot()
 	helper := filepath.Join(filepath.Dir(s.config.Worker), "accountsetupcheck.exe")
 	resumePath := filepath.Join(account.Dir, "session.json")
@@ -281,11 +317,14 @@ func (s *Server) activationPlan(ctx context.Context, account *Account, runDir st
 		"-dir", account.Dir, "-resume", resumePath, "-dump", dump)
 	if err != nil {
 		if isActivationUnauthorized(output) && ctx.Err() == nil {
+			if allowFreshResume && activationResumeIsFresh(resumePath, time.Now()) {
+				return nil, resumePath, false, nil
+			}
 			if password := fallback.take(); password != "" {
 				refreshed := filepath.Join(runDir, "gsa-refreshed.json")
 				refreshDump := filepath.Join(runDir, "setup-refreshed.html")
 				refreshedOut, refreshErr := s.runActivationCmdWithPassword(ctx, root, account.Dir, account.AppleID, password, helper,
-					"-dir", account.Dir, "-checkpoint", refreshed, "-dump", refreshDump)
+					activationRefreshHelperArgs(account.Dir, refreshed, refreshDump)...)
 				if refreshErr == nil {
 					plan, planErr := parseActivationPlan(refreshedOut)
 					if planErr == nil {
@@ -297,14 +336,22 @@ func (s *Server) activationPlan(ctx context.Context, account *Account, runDir st
 				if isActivationUnauthorized(refreshedOut) && replaceGSACheckpoint(refreshed, resumePath, account.AppleID) == nil {
 					return nil, refreshed, false, nil
 				}
-				return nil, "", false, errors.New("未能重新验证 Apple 登录，已停止本次激活")
+				message := "未能重新验证 Apple 登录，已停止本次激活"
+				if detail := safeActivationDetail(refreshedOut); detail != "" {
+					message += "（" + detail + "）"
+				}
+				return nil, "", false, errors.New(message)
 			}
-			if info, statErr := os.Stat(resumePath); statErr == nil && time.Since(info.ModTime()) < 2*time.Minute {
+			if activationResumeIsFresh(resumePath, time.Now()) {
 				return nil, resumePath, false, nil
 			}
 			return nil, "", false, errors.New("Apple 登录凭证已过期，请点击“重新连接”重新验证后再激活")
 		}
-		return nil, "", false, errors.New("无法读取 Apple 当前条款状态")
+		message := "无法读取 Apple 当前条款状态"
+		if detail := safeActivationDetail(output); detail != "" {
+			message += "（" + detail + "）"
+		}
+		return nil, "", false, errors.New(message)
 	}
 	plan, err := parseActivationPlan(output)
 	return plan, resumePath, err == nil, err
@@ -476,7 +523,7 @@ func (s *Server) submitActivationDelegate(ctx context.Context, root string, acco
 		refreshedGSA := filepath.Join(workDir, "gsa-delegate-refreshed.json")
 		refreshedCheckpoint := filepath.Join(workDir, "icloud-accepted-refreshed.json")
 		retryOutput, retryErr := s.runActivationCmdWithPassword(ctx, root, account.Dir, account.AppleID, password, helper,
-			buildArgs([]string{"-checkpoint", refreshedGSA}, "delegate-refreshed.plist", refreshedCheckpoint)...)
+			buildArgs(activationDelegateRefreshAuthArgs(refreshedGSA), "delegate-refreshed.plist", refreshedCheckpoint)...)
 		if activationDelegateSucceeded(retryOutput, retryErr) || isActivationTermsUpdateRequired(retryOutput) {
 			_ = replaceGSACheckpoint(refreshedGSA, filepath.Join(account.Dir, "session.json"), account.AppleID)
 		}
@@ -543,7 +590,7 @@ func (s *Server) runActivation(parent context.Context, account *Account, accept 
 	ctx, cancel := context.WithTimeout(parent, 3*time.Minute)
 	defer cancel()
 	fallback := activationPassword(password)
-	plan, resumePath, termsRequired, err := s.activationPlan(ctx, account, runDir, &fallback)
+	plan, resumePath, termsRequired, err := s.activationPlan(ctx, account, runDir, &fallback, true)
 	if err != nil {
 		return control.Result{Message: err.Error(), Stage: "activation-plan"}
 	}
@@ -554,7 +601,7 @@ func (s *Server) runActivation(parent context.Context, account *Account, accept 
 	if !activationDelegateSucceeded(delegateOutput, delegateErr) && !termsRequired && isActivationTermsUpdateRequired(delegateOutput) {
 		termsRetryDir := filepath.Join(runDir, "terms-retry")
 		if err := os.MkdirAll(termsRetryDir, 0700); err == nil {
-			retryPlan, retryResumePath, retryTermsRequired, retryErr := s.activationPlan(ctx, account, termsRetryDir, &fallback)
+			retryPlan, retryResumePath, retryTermsRequired, retryErr := s.activationPlan(ctx, account, termsRetryDir, &fallback, false)
 			if retryErr == nil && retryTermsRequired && retryPlan != nil {
 				plan, resumePath = retryPlan, retryResumePath
 				checkpoint, delegateOutput, delegateErr, early = s.runActivationAttempt(ctx, root, runDir, "2", account, plan, resumePath, true, accept, autoApprove, approvedTuple, &fallback)

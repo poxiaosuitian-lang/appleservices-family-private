@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
 	"howett.net/plist"
 )
@@ -21,6 +22,9 @@ func TestAppleTransportPreservesProxyAndCertificateVerification(t *testing.T) {
 	}
 	if transport.TLSClientConfig == nil || transport.TLSClientConfig.RootCAs == nil || transport.TLSClientConfig.InsecureSkipVerify {
 		t.Fatal("Apple certificate verification is not enabled")
+	}
+	if transport.TLSHandshakeTimeout < 25*time.Second {
+		t.Fatalf("TLSHandshakeTimeout = %v, want >= 25s for slow proxies", transport.TLSHandshakeTimeout)
 	}
 }
 

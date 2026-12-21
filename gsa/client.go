@@ -171,7 +171,7 @@ func (c *Client) gsaRoundTrip(request map[string]any, body []byte, headers map[s
 		http.Headers(headers),
 		http.Transport(c.transport),
 		http.CookieJar(c.cookieJar),
-		http.Timeout(30*time.Second),
+		http.Timeout(45*time.Second),
 	)
 	op, _ := request["o"].(string)
 	if result != nil && result.StatusCode != 200 {

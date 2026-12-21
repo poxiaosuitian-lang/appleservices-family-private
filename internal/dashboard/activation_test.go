@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	appleservices "github.com/Laky-64/appleservices"
 )
@@ -242,5 +243,51 @@ func TestActivationDelegateOutcomeClassifiers(t *testing.T) {
 	}
 	if isActivationDelegateTransportRetryable([]byte("Mac NAC attached; validation-bytes=517\ndelegate accepted; mme-token-present=true\nicloud: storage transport failed (HTTP 0)\n")) {
 		t.Fatal("incorrectly marked post-delegate storage failure as full delegate retryable")
+	}
+}
+
+func TestActivationRefreshArgsUseLocalTrustedCodeAndFreshResumeWindow(t *testing.T) {
+	planArgs := activationRefreshHelperArgs("state/accounts/07-account", "gsa-refreshed.json", "setup-refreshed.html")
+	if !slices.Contains(planArgs, "-local-trusted-code") || !slices.Contains(planArgs, "-checkpoint") {
+		t.Fatalf("activationRefreshHelperArgs missing -local-trusted-code or -checkpoint: %v", planArgs)
+	}
+	delegateArgs := activationDelegateRefreshAuthArgs("gsa-delegate-refreshed.json")
+	if !slices.Contains(delegateArgs, "-local-trusted-code") || !slices.Contains(delegateArgs, "-checkpoint") {
+		t.Fatalf("activationDelegateRefreshAuthArgs missing -local-trusted-code or -checkpoint: %v", delegateArgs)
+	}
+
+	dir := t.TempDir()
+	sessionPath := filepath.Join(dir, "session.json")
+	if err := os.WriteFile(sessionPath, []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := os.Chtimes(sessionPath, now.Add(-30*time.Second), now.Add(-30*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if !activationResumeIsFresh(sessionPath, now) {
+		t.Fatal("30s-old session.json should be treated as fresh")
+	}
+	if err := os.Chtimes(sessionPath, now.Add(-3*time.Minute), now.Add(-3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if activationResumeIsFresh(sessionPath, now) {
+		t.Fatal("3m-old session.json should not be treated as fresh")
+	}
+
+	timeoutDetail := safeActivationDetail([]byte("gsa: init request: gsa: request failed: Post \"https://gsa.apple.com/grandslam/GsService2\": net/http: TLS handshake timeout\nAPPLESERVICES_APPLEID=owner@example.test\n"))
+	for _, want := range []string{"gsa: init request", "request failed", "TLS handshake timeout"} {
+		if !strings.Contains(timeoutDetail, want) {
+			t.Fatalf("safeActivationDetail(%q) missing %q", timeoutDetail, want)
+		}
+	}
+	if strings.Contains(timeoutDetail, "owner@example.test") {
+		t.Fatalf("safeActivationDetail leaked email: %q", timeoutDetail)
+	}
+	gsaDetail := safeActivationDetail([]byte("gsa: complete rejected (protocol=s2k, ec=-22421)\ngsa: submit trusted-device code: status 409\nlocal trusted code unavailable\n"))
+	for _, want := range []string{"ec=-22421", "submit trusted-device code: status 409", "local trusted code unavailable"} {
+		if !strings.Contains(gsaDetail, want) {
+			t.Fatalf("safeActivationDetail(%q) missing %q", gsaDetail, want)
+		}
 	}
 }

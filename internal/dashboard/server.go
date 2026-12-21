@@ -1433,6 +1433,8 @@ func lastProcessError(path string) string {
 			return "Apple 拒绝了登录请求（HTTP 403），已停止重试"
 		case strings.Contains(line, "gsa: request did not reach the application (HTTP 503)"), strings.Contains(line, "gsa: no usable response (HTTP 503)"):
 			return "Apple 登录服务暂时不可用（HTTP 503），请稍后重新连接"
+		case strings.Contains(line, "TLS handshake timeout"), strings.Contains(line, "aps: courier TLS verification or handshake failed"):
+			return "连接 Apple 握手超时（代理线路延迟较高），请稍后重新连接"
 		case strings.Contains(line, "gsa: no usable response"):
 			return "未收到有效的登录结果，已停止重试"
 		case strings.Contains(line, "saved login session cannot be restored"), strings.Contains(line, "saved device session was not accepted"), strings.Contains(line, "saved iCloud session was not accepted"), strings.Contains(line, "saved login session is incomplete"):
@@ -1746,6 +1748,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			if selected != nil && (action.Action == "activation-plan" || action.Action == "activation-accept") {
 				result = s.activationAction(r.Context(), selected, action.Action == "activation-accept", action.Code)
+				if result.OK && result.Stage == "activation-completed" {
+					cacheSafeActionResult(selected, &result)
+					s.setMessage(selected, result.Message)
+				}
 				json.NewEncoder(w).Encode(result)
 				return
 			}

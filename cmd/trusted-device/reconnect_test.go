@@ -139,7 +139,7 @@ func TestTransientLoginFailureClassification(t *testing.T) {
 		{nil, false}, {context.Canceled, false}, {context.DeadlineExceeded, true}, {io.EOF, true},
 		{&icloud.StorageError{Stage: "transport"}, true}, {&icloud.StorageError{Stage: "settings-transport"}, true},
 		{&icloud.StorageError{Stage: "authentication"}, false}, {&icloud.StorageError{HTTPStatus: 403}, false},
-		{&gsa.AuthenticationError{HTTPStatus: 503}, true}, {&gsa.AuthenticationError{Code: -22406}, true}, {&gsa.AuthenticationError{Code: -20101}, false},
+		{&gsa.AuthenticationError{HTTPStatus: 503}, true}, {&gsa.AuthenticationError{Code: -22406}, true}, {&gsa.AuthenticationError{Code: -22421}, true}, {&gsa.AuthenticationError{Code: -20101}, false},
 		{&gsa.DeviceRequestError{HTTPStatus: 429}, false}, {&gsa.DeviceRequestError{Transport: true}, true},
 		{&icloud.DelegateError{Transport: true}, true}, {&icloud.DelegateError{Stage: "mobileme delegate refused status=1"}, true}, {errVerificationRequired, false},
 		{errors.New("different account"), false},
@@ -1044,5 +1044,55 @@ func TestHandshake503BacksOffAndStopsInsteadOfLoopingAt30s(t *testing.T) {
 	retry.afterFailure(err503)
 	if retry.channel() != nil {
 		t.Fatal("503 kept looping after 3 bounded retries")
+	}
+}
+
+func TestTransientGSA22421After503RecoversCalmlyWithoutBlocking(t *testing.T) {
+	var gate reconnectGate
+	var retry renewalRetry
+	defer retry.stop()
+
+	begin := func() (maintainedLogin, error) {
+		return &fakeMaintainedLogin{account: "owner", listErr: &gsa.DeviceRequestError{HTTPStatus: 401}}, nil
+	}
+	err503 := fakeHTTPStatusError(503)
+	err22421 := &gsa.AuthenticationError{Operation: "complete", Code: -22421}
+	calls := 0
+	fresh := func() (maintainedLogin, error) {
+		calls++
+		switch calls {
+		case 1:
+			return nil, err503
+		case 2:
+			return nil, err22421
+		default:
+			return &fakeMaintainedLogin{account: "owner"}, nil
+		}
+	}
+
+	// First attempt hits GSA handshake HTTP 503 -> unblocked, schedules 30s retry.
+	_, _, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, renewNormally, "fixture", &gate)
+	if !errors.Is(err, err503) || gate.blocked {
+		t.Fatalf("503 blocked reconnectGate: err=%v blocked=%v", err, gate.blocked)
+	}
+	retry.afterFailure(err)
+	if retry.channel() == nil || retry.delay != 30*time.Second {
+		t.Fatalf("503 did not schedule initial 30s retry: delay=%v chan=%v", retry.delay, retry.channel())
+	}
+
+	// Second attempt hits GSA ec=-22421 -> must stay unblocked and back off calmly to 2m.
+	_, _, err = renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, renewNormally, "fixture", &gate)
+	if !errors.Is(err, err22421) || gate.blocked || renewalDiagnostic(err) != "gsa http=0 code=-22421" {
+		t.Fatalf("GSA -22421 blocked gate or misreported diagnostic: err=%v blocked=%v diag=%q", err, gate.blocked, renewalDiagnostic(err))
+	}
+	retry.afterFailure(err)
+	if retry.channel() == nil || retry.delay != 2*time.Minute || retry.onPushRestored() {
+		t.Fatalf("GSA -22421 did not schedule calm 2m retry: delay=%v chan=%v", retry.delay, retry.channel())
+	}
+
+	// Third attempt recovers cleanly once Apple cools down.
+	got, devices, err := renewWithReconnect(begin, fresh, "owner", appleservices.DeviceRegistration{}, renewNormally, "fixture", &gate)
+	if err != nil || got == nil || len(devices) != 1 || gate.blocked || calls != 3 {
+		t.Fatalf("did not recover after 503 -> -22421 sequence: err=%v devs=%d blocked=%v calls=%d", err, len(devices), gate.blocked, calls)
 	}
 }

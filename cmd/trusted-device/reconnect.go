@@ -330,11 +330,12 @@ func shouldFinishInterruptedRenewal(resultOK bool, resultStage, statusState stri
 	return !resultOK && statusState == "reconnect_required"
 }
 
-// Apple GSA ec=-22406 is a transient server/rate-limit error rather than a
-// bad password or account restriction.
+// Apple GSA ec=-22406 and ec=-22421 ("This action could not be completed.
+// Try Again") are transient server/rate-limit errors rather than a bad
+// password or account restriction during saved-password renewal.
 func isTransientGSARateLimit(err error) bool {
 	var auth *gsa.AuthenticationError
-	return errors.As(err, &auth) && auth.Code == -22406
+	return errors.As(err, &auth) && (auth.Code == -22406 || auth.Code == -22421)
 }
 
 func isTransientDelegateFailure(err error) bool {
