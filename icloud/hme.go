@@ -30,7 +30,10 @@ const (
 	hmeWebUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
 )
 
-var hmeEntitlementRetryDelay = 2 * time.Second
+var (
+	hmeEntitlementRetryDelay = 2 * time.Second
+	hmeHTTPTimeout           = 35 * time.Second
+)
 
 var (
 	ErrHMEAuthenticationRequired      = errors.New("hide my email web authentication required")
@@ -120,7 +123,7 @@ func (c *HideMyEmailClient) resetHTTP() {
 	transport := gsa.AppleRootTransport().(*http.Transport)
 	transport.Proxy = nil
 	c.jar = &webSessionJar{CookieJar: jar}
-	c.http = &http.Client{Jar: c.jar, Transport: transport, Timeout: 35 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	c.http = &http.Client{Jar: c.jar, Transport: transport, Timeout: hmeHTTPTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 func randomHex(bytesCount int) string {
@@ -274,7 +277,16 @@ func isRetryablePreAuthTransportError(ctx context.Context, response *http.Respon
 	if err == nil || response != nil || (ctx != nil && ctx.Err() != nil) {
 		return false
 	}
-	return !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	// Go's http.Client.Timeout wraps context.DeadlineExceeded even when the
+	// caller's ctx is still alive. Allow a single fresh-connection retry for
+	// per-request timeouts only while ctx is non-nil and not expired.
+	if errors.Is(err, context.DeadlineExceeded) {
+		return ctx != nil && ctx.Err() == nil
+	}
+	return true
 }
 
 func waitPreAuthRetry(ctx context.Context) error {
@@ -641,18 +653,34 @@ func (c *HideMyEmailClient) hmeSetupRequestOnce(ctx context.Context, method, end
 	}
 	defer response.Body.Close()
 	data, readErr := io.ReadAll(io.LimitReader(response.Body, (4<<20)+1))
-	if readErr != nil || len(data) > 4<<20 {
-		return response, nil, errors.New("invalid response")
-	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return response, nil, fmt.Errorf("HTTP %d", response.StatusCode)
+	}
+	if readErr != nil {
+		return nil, nil, readErr
+	}
+	if len(data) > 4<<20 {
+		return response, nil, errors.New("invalid response")
 	}
 	return response, data, nil
 }
 
+func isRetryableSetupStatus(response *http.Response) bool {
+	if response == nil {
+		return false
+	}
+	switch response.StatusCode {
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *HideMyEmailClient) hmeSetupRequest(ctx context.Context, method, endpoint string, body []byte, retryTransport bool) ([]byte, error) {
 	response, data, err := c.hmeSetupRequestOnce(ctx, method, endpoint, body)
-	if retryTransport && isRetryablePreAuthTransportError(ctx, response, err) {
+	retryableStatus := ctx != nil && ctx.Err() == nil && isRetryableSetupStatus(response)
+	if retryTransport && (isRetryablePreAuthTransportError(ctx, response, err) || retryableStatus) {
 		closeIdleHTTPConnections(c.http)
 		if waitErr := waitPreAuthRetry(ctx); waitErr != nil {
 			return nil, waitErr

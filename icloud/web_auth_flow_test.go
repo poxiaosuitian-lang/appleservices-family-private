@@ -466,3 +466,186 @@ func TestWebAuthRetriesTransientSRPInit900007Once(t *testing.T) {
 		}
 	})
 }
+
+func TestWebAuthRetriesPerRequestTimeoutOnSetupAndNeverReplaysComplete(t *testing.T) {
+	oldTimeout := hmeHTTPTimeout
+	hmeHTTPTimeout = 120 * time.Millisecond
+	defer func() { hmeHTTPTimeout = oldTimeout }()
+
+	t.Run("accountLogin-client-timeout-retries-once-while-ctx-alive", func(t *testing.T) {
+		var accountLoginCalls, trustCalls, codePosts int
+		var server *httptest.Server
+		server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/auth/authorize/signin":
+				w.Header().Set("scnt", "synthetic-context")
+				w.Write([]byte(`{}`))
+			case "/auth/federate":
+				w.Write([]byte(`{}`))
+			case "/auth/signin/init":
+				var req struct{ A string }
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				A, _ := base64.StdEncoding.DecodeString(req.A)
+				salt, B, _, _ := webServerProofs("s2k", new(big.Int).SetBytes(A))
+				json.NewEncoder(w).Encode(map[string]any{"iteration": 1000, "salt": base64.StdEncoding.EncodeToString(salt), "b": base64.StdEncoding.EncodeToString(B), "c": "synthetic-challenge", "protocol": "s2k"})
+			case "/auth/signin/complete":
+				w.WriteHeader(http.StatusConflict)
+				w.Write([]byte(`{"authType":"hsa2"}`))
+			case "/auth/verify/trusteddevice/securitycode":
+				if r.Method == http.MethodPut {
+					w.WriteHeader(http.StatusAccepted)
+					w.Write([]byte(`{}`))
+					return
+				}
+				codePosts++
+				w.Header().Set("X-Apple-Session-Token", "synthetic-session-token")
+				w.Header().Set("X-Apple-ID-Account-Country", "USA")
+				w.Write([]byte(`{"valid":true}`))
+			case "/auth/2sv/trust":
+				trustCalls++
+				if trustCalls == 1 {
+					select {
+					case <-r.Context().Done():
+					case <-time.After(300 * time.Millisecond):
+					}
+					return
+				}
+				w.Header().Set("X-Apple-TwoSV-Trust-Token", "synthetic-trust-token")
+				w.WriteHeader(http.StatusNoContent)
+			case "/setup/accountLogin":
+				accountLoginCalls++
+				if accountLoginCalls == 1 {
+					select {
+					case <-r.Context().Done():
+					case <-time.After(300 * time.Millisecond):
+					}
+					return
+				}
+				http.SetCookie(w, &http.Cookie{Name: "X-APPLE-WEBAUTH-TOKEN", Value: "web-token", Path: "/"})
+				http.SetCookie(w, &http.Cookie{Name: "X-APPLE-WEBAUTH-USER", Value: "web-user", Path: "/"})
+				json.NewEncoder(w).Encode(map[string]any{
+					"dsInfo":      map[string]any{"dsid": "123", "languageCode": "en-us"},
+					"webservices": map[string]any{"premiummailsettings": map[string]any{"url": server.URL}},
+				})
+			default:
+				http.Error(w, "", 404)
+			}
+		}))
+		defer server.Close()
+
+		c := &HideMyEmailClient{
+			appleID:     "owner@example.test",
+			authBase:    server.URL + "/auth",
+			setupBase:   server.URL + "/setup",
+			sessionPath: filepath.Join(t.TempDir(), "hme-session.json"),
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := c.Authenticate(ctx, "synthetic-password", func(context.Context) (string, error) {
+			return "123456", nil
+		}); err != nil {
+			t.Fatalf("Authenticate() failed to recover from per-request timeout: %v", err)
+		}
+		if codePosts != 1 || trustCalls != 2 || accountLoginCalls != 2 {
+			t.Fatalf("unexpected call counts: codePosts=%d trustCalls=%d accountLoginCalls=%d", codePosts, trustCalls, accountLoginCalls)
+		}
+	})
+
+	t.Run("accountLogin-503-retries-once", func(t *testing.T) {
+		var accountLoginCalls int
+		var server *httptest.Server
+		server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/accountLogin" {
+				http.Error(w, "", 404)
+				return
+			}
+			accountLoginCalls++
+			if accountLoginCalls == 1 {
+				http.Error(w, "busy", http.StatusServiceUnavailable)
+				return
+			}
+			http.SetCookie(w, &http.Cookie{Name: "X-APPLE-WEBAUTH-TOKEN", Value: "web-token", Path: "/"})
+			http.SetCookie(w, &http.Cookie{Name: "X-APPLE-WEBAUTH-USER", Value: "web-user", Path: "/"})
+			json.NewEncoder(w).Encode(map[string]any{
+				"dsInfo":      map[string]any{"dsid": "123", "languageCode": "en-us"},
+				"webservices": map[string]any{"premiummailsettings": map[string]any{"url": server.URL}},
+			})
+		}))
+		defer server.Close()
+
+		c := &HideMyEmailClient{
+			appleID:     "owner@example.test",
+			setupBase:   server.URL,
+			sessionPath: filepath.Join(t.TempDir(), "hme-session.json"),
+		}
+		c.resetHTTP()
+		if err := c.accountLogin(context.Background(), &hmeAuthState{sessionToken: "sess", accountCountry: "USA", trustToken: "trust"}, false); err != nil {
+			t.Fatalf("accountLogin() failed to recover from transient 503: %v", err)
+		}
+		if accountLoginCalls != 2 {
+			t.Fatalf("expected 2 accountLogin calls, got %d", accountLoginCalls)
+		}
+	})
+
+	t.Run("caller-ctx-deadline-does-not-retry", func(t *testing.T) {
+		var accountLoginCalls int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			accountLoginCalls++
+			select {
+			case <-r.Context().Done():
+			case <-time.After(300 * time.Millisecond):
+			}
+		}))
+		defer server.Close()
+
+		c := &HideMyEmailClient{
+			appleID:     "owner@example.test",
+			setupBase:   server.URL,
+			sessionPath: filepath.Join(t.TempDir(), "hme-session.json"),
+		}
+		c.resetHTTP()
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		err := c.accountLogin(ctx, &hmeAuthState{sessionToken: "sess", accountCountry: "USA", trustToken: "trust"}, false)
+		if err == nil || !strings.Contains(err.Error(), "timeout") {
+			t.Fatalf("expected timeout error on caller ctx expiry, got %v", err)
+		}
+		if accountLoginCalls != 1 {
+			t.Fatalf("caller ctx timeout retried: got %d calls", accountLoginCalls)
+		}
+	})
+
+	t.Run("complete-timeout-is-never-replayed", func(t *testing.T) {
+		var completes int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/auth/authorize/signin", "/auth/federate":
+				w.Write([]byte(`{}`))
+			case "/auth/signin/init":
+				var req struct{ A string }
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				A, _ := base64.StdEncoding.DecodeString(req.A)
+				salt, B, _, _ := webServerProofs("s2k", new(big.Int).SetBytes(A))
+				json.NewEncoder(w).Encode(map[string]any{"iteration": 1000, "salt": base64.StdEncoding.EncodeToString(salt), "b": base64.StdEncoding.EncodeToString(B), "c": "synthetic-challenge", "protocol": "s2k"})
+			case "/auth/signin/complete":
+				completes++
+				select {
+				case <-r.Context().Done():
+				case <-time.After(300 * time.Millisecond):
+				}
+			}
+		}))
+		defer server.Close()
+
+		c := &HideMyEmailClient{appleID: "owner@example.test", serviceName: "mccgateway", authBase: server.URL + "/auth", sessionPath: filepath.Join(t.TempDir(), "session.json")}
+		err := c.Authenticate(context.Background(), "synthetic-password", nil)
+		if err == nil {
+			t.Fatal("expected timeout error from /signin/complete")
+		}
+		if completes != 1 {
+			t.Fatalf("/signin/complete was replayed on timeout: %d attempts", completes)
+		}
+	})
+}
