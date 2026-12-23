@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+
+	"github.com/Laky-64/appleservices/internal/atomicfile"
 )
 
 // An account owns one device identity and one login session. Each lives in its
@@ -183,7 +185,7 @@ func saveRegistry(root string, accounts []*registryEntry) error {
 	if err := os.WriteFile(temp, data, 0600); err != nil {
 		return err
 	}
-	return os.Rename(temp, registryPath(root))
+	return atomicfile.Replace(temp, registryPath(root))
 }
 
 // newAccountDir allocates a fresh state directory. It never reuses an existing

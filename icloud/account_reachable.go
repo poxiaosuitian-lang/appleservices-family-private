@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Laky-64/appleservices/gsa"
+	"github.com/Laky-64/appleservices/internal/atomicfile"
 	"github.com/Laky-64/appleservices/internal/netdiag"
 	"github.com/Laky-64/appleservices/internal/srp"
 )
@@ -144,7 +145,7 @@ func (c *AppleAccountClient) saveSession() error {
 	if err := os.WriteFile(temp, data, 0600); err != nil {
 		return err
 	}
-	return os.Rename(temp, c.sessionPath)
+	return atomicfile.Replace(temp, c.sessionPath)
 }
 
 func (c *AppleAccountClient) ensurePortalSession(ctx context.Context) error {

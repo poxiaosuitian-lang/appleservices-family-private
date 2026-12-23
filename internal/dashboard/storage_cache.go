@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Laky-64/appleservices/icloud"
+	"github.com/Laky-64/appleservices/internal/atomicfile"
 )
 
 const (
@@ -71,7 +72,7 @@ func writeSafeCache(path string, value any) error {
 	if err := temporary.Close(); err != nil {
 		return err
 	}
-	return os.Rename(temporaryPath, path)
+	return atomicfile.Replace(temporaryPath, path)
 }
 
 func writeStorageCache(account *Account, storage *icloud.StorageInfo) (time.Time, error) {

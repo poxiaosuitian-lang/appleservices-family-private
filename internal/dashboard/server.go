@@ -72,7 +72,9 @@ type Server struct {
 	verifyProxyApple  func(context.Context, string) error
 	nowFunc           func() time.Time
 	proxyCooldownTTL  time.Duration
-	recoveryStatus    sync.Map
+	recoveryStatus       sync.Map
+	recoveryAutoLoginAt  sync.Map
+	startRecoveryAccount func(context.Context, *Account, bool) control.Result
 	// registryNote reports why the account list could not be loaded, so a
 	// failure is surfaced instead of silently presenting an empty list.
 	registryNote string
@@ -1485,6 +1487,8 @@ func lastProcessError(path string) string {
 			return "验证码已经通过，但 Apple 拒绝了 iCloud 服务会话；已保留验证会话，请继续处理账号激活或条款状态"
 		case strings.Contains(line, "client push certificate/key are unavailable"):
 			return "该账号的独立 Mac 推送身份尚未初始化，请重新连接"
+		case strings.Contains(line, "could not save local runtime status"):
+			return "本机状态文件保存冲突导致后台退出，请重新连接"
 		default:
 			return "请检查该账号的本机诊断日志；设备身份仍保留"
 		}

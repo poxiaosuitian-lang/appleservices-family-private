@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/Laky-64/appleservices/internal/atomicfile"
 	"github.com/Laky-64/appleservices/internal/hmesync"
 )
 
@@ -90,7 +91,7 @@ func (s *Server) writeSyncProfiles(value syncProfiles) error {
 		err = closeErr
 	}
 	if err == nil {
-		err = os.Rename(file.Name(), filepath.Join(s.config.Dir, "sync-profiles.dpapi"))
+		err = atomicfile.Replace(file.Name(), filepath.Join(s.config.Dir, "sync-profiles.dpapi"))
 	}
 	if err != nil {
 		return errors.New("无法保存服务器配置")

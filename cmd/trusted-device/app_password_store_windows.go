@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/Laky-64/appleservices/internal/atomicfile"
 )
 
 type protectedAppPassword struct {
@@ -139,7 +141,7 @@ func writeAppPasswordCiphertext(path string, encrypted []byte) error {
 	if err := file.Close(); err != nil {
 		return err
 	}
-	return os.Rename(file.Name(), path)
+	return atomicfile.Replace(file.Name(), path)
 }
 
 func (s fileStore) LoadAppPassword(appleID string) (*appPasswordRecord, error) {

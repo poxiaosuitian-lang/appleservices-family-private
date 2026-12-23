@@ -13,6 +13,7 @@ import (
 	"github.com/Laky-64/appleservices/gsa"
 	"github.com/Laky-64/appleservices/icloud"
 	"github.com/Laky-64/appleservices/internal/accountstate"
+	"github.com/Laky-64/appleservices/internal/atomicfile"
 	"github.com/Laky-64/appleservices/internal/buildinfo"
 	"github.com/Laky-64/appleservices/internal/control"
 )
@@ -212,7 +213,7 @@ func writeJSONFile(path string, value any) error {
 	if err := file.Close(); err != nil {
 		return err
 	}
-	return os.Rename(file.Name(), path)
+	return atomicfile.Replace(file.Name(), path)
 }
 
 func (s *runtimeStatus) save(dir string) error {

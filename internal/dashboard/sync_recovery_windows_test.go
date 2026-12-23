@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Laky-64/appleservices"
 	"github.com/Laky-64/appleservices/internal/control"
 	"github.com/Laky-64/appleservices/internal/hmesync"
 )
@@ -515,4 +516,185 @@ func TestRecoveryListenerIsolatesUnboundSourceOn409(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+func writeRecoverySavedSessionFixture(t *testing.T, dir, appleID string) {
+	t.Helper()
+	raw, _ := json.Marshal(appleservices.Session{
+		AppleID:             appleID,
+		DSID:                "1234567890",
+		DeviceIdentityToken: "synthetic-device-token",
+		Tokens: map[string]string{
+			"com.apple.gs.idms.pet":     "pet-token",
+			"com.apple.gs.idms.hb":      "hb-token",
+			"com.apple.gs.appleid.auth": "auth-token",
+		},
+	})
+	if err := os.WriteFile(filepath.Join(dir, "session.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRecoveryJobAutoLogsInOfflineAccountBeforeServerRecovery(t *testing.T) {
+	oldInitial := recoveryInitialWaitWindow
+	oldTimeout := recoveryAutoLoginTimeout
+	oldGrace := recoveryLaunchGrace
+	oldPoll := recoveryPollInterval
+	oldCooldown := recoveryAutoLoginCooldown
+	recoveryInitialWaitWindow = 100 * time.Millisecond
+	recoveryAutoLoginTimeout = 2 * time.Second
+	recoveryLaunchGrace = 200 * time.Millisecond
+	recoveryPollInterval = 10 * time.Millisecond
+	recoveryAutoLoginCooldown = 5 * time.Minute
+	defer func() {
+		recoveryInitialWaitWindow = oldInitial
+		recoveryAutoLoginTimeout = oldTimeout
+		recoveryLaunchGrace = oldGrace
+		recoveryPollInterval = oldPoll
+		recoveryAutoLoginCooldown = oldCooldown
+	}()
+
+	setup := func(t *testing.T, jobKind string, initialStatus Status, withSavedSession bool) (*Server, syncProfile, *Account, string, *atomic.Int32, *atomic.Int32, *bool) {
+		t.Helper()
+		dir := t.TempDir()
+		executable, _ := os.Executable()
+		s, err := New(Config{Dir: dir, Worker: executable, Port: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.listener.Close() })
+		acctDir := filepath.Join(dir, "07-account")
+		if err := os.MkdirAll(acctDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		acc := &Account{ID: "07-account", AppleID: "owner@example.test", Dir: acctDir}
+		s.accounts = []*Account{acc}
+		source := hmesync.SourceID(acc.AppleID)
+		cfg, err := s.changeSyncProfiles(syncProfileInput{Operation: "save", URL: "https://destination.example.test", Token: strings.Repeat("k", 32)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Profiles[0].RecoverySources = map[string]string{acc.ID: source}
+		if err := s.writeSyncProfiles(cfg); err != nil {
+			t.Fatal(err)
+		}
+		if withSavedSession {
+			writeRecoverySavedSessionFixture(t, acctDir, acc.AppleID)
+		}
+		rawStatus, _ := json.Marshal(initialStatus)
+		if err := os.WriteFile(filepath.Join(acctDir, "runtime.json"), rawStatus, 0600); err != nil {
+			t.Fatal(err)
+		}
+		var workerCalls, startCalls atomic.Int32
+		var gotResume bool
+		worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			workerCalls.Add(1)
+			var action control.Action
+			want := "hme-server-login"
+			if jobKind == "web_session" {
+				want = "hme-server-web-recover"
+			}
+			if json.NewDecoder(r.Body).Decode(&action) != nil || action.Action != want {
+				t.Errorf("unexpected worker action: %#v want %s", action, want)
+			}
+			json.NewEncoder(w).Encode(control.Result{OK: true, ServerLogin: &hmesync.LoginResult{State: "ready", SourceID: source}})
+		}))
+		t.Cleanup(worker.Close)
+		rawCtrl, _ := json.Marshal(control.Record{PID: os.Getpid(), URL: worker.URL, Token: strings.Repeat("a", 64)})
+		if err := os.WriteFile(filepath.Join(acctDir, "control.json"), rawCtrl, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return s, cfg.Profiles[0], acc, source, &workerCalls, &startCalls, &gotResume
+	}
+
+	t.Run("offline-failed-account-auto-logs-in-and-completes-native-recovery", func(t *testing.T) {
+		s, p, acc, source, workerCalls, startCalls, gotResume := setup(t, "apple_login", Status{State: "failed", Running: false, Authenticated: false}, true)
+		s.startRecoveryAccount = func(_ context.Context, a *Account, resume bool) control.Result {
+			startCalls.Add(1)
+			*gotResume = resume
+			go func() {
+				time.Sleep(30 * time.Millisecond)
+				online, _ := json.Marshal(Status{PID: os.Getpid(), State: "online", Running: true, Authenticated: true, UpdatedAt: time.Now().UTC()})
+				_ = os.WriteFile(filepath.Join(a.Dir, "runtime.json"), online, 0600)
+			}()
+			return control.Result{OK: true, Message: "正在恢复已保存的 Apple 登录会话"}
+		}
+		got := s.handleRecoveryJob(context.Background(), p, hmesync.RecoveryJob{ID: "job-auto-1", SourceID: source, Kind: "apple_login"})
+		if got != "ready" {
+			t.Fatalf("expected outcome ready after auto-login, got %q", got)
+		}
+		if startCalls.Load() != 1 || !*gotResume || workerCalls.Load() != 1 {
+			t.Fatalf("unexpected counts: startCalls=%d resume=%t workerCalls=%d", startCalls.Load(), *gotResume, workerCalls.Load())
+		}
+		_ = acc
+	})
+
+	t.Run("offline-account-auto-logs-in-for-web-session-recovery", func(t *testing.T) {
+		s, p, _, source, workerCalls, startCalls, _ := setup(t, "web_session", Status{State: "stopped", Running: false, Authenticated: false}, true)
+		s.startRecoveryAccount = func(_ context.Context, a *Account, _ bool) control.Result {
+			startCalls.Add(1)
+			online, _ := json.Marshal(Status{PID: os.Getpid(), State: "online", Running: true, Authenticated: true, UpdatedAt: time.Now().UTC()})
+			_ = os.WriteFile(filepath.Join(a.Dir, "runtime.json"), online, 0600)
+			return control.Result{OK: true}
+		}
+		got := s.handleRecoveryJob(context.Background(), p, hmesync.RecoveryJob{ID: "job-web-1", Lease: strings.Repeat("b", 64), SourceID: source, Kind: "web_session"})
+		if got != "ready" || startCalls.Load() != 1 || workerCalls.Load() != 1 {
+			t.Fatalf("web auto-login recovery failed: got=%q startCalls=%d workerCalls=%d", got, startCalls.Load(), workerCalls.Load())
+		}
+	})
+
+	t.Run("running-reconnect-required-account-auto-restarts-and-recovers", func(t *testing.T) {
+		s, p, _, source, workerCalls, startCalls, _ := setup(t, "apple_login", Status{PID: os.Getpid(), State: "reconnect_required", Running: true, Authenticated: false}, true)
+		s.startRecoveryAccount = func(_ context.Context, a *Account, _ bool) control.Result {
+			startCalls.Add(1)
+			online, _ := json.Marshal(Status{PID: os.Getpid(), State: "online", Running: true, Authenticated: true, UpdatedAt: time.Now().UTC()})
+			_ = os.WriteFile(filepath.Join(a.Dir, "runtime.json"), online, 0600)
+			return control.Result{OK: true}
+		}
+		got := s.handleRecoveryJob(context.Background(), p, hmesync.RecoveryJob{ID: "job-reconn-1", SourceID: source, Kind: "apple_login"})
+		if got != "ready" || startCalls.Load() != 1 || workerCalls.Load() != 1 {
+			t.Fatalf("stuck reconnect_required recovery failed: got=%q startCalls=%d workerCalls=%d", got, startCalls.Load(), workerCalls.Load())
+		}
+	})
+
+	t.Run("restricted-account-never-auto-starts", func(t *testing.T) {
+		s, p, _, source, workerCalls, startCalls, _ := setup(t, "apple_login", Status{State: "account_inactive", Running: false, Authenticated: false}, true)
+		s.startRecoveryAccount = func(context.Context, *Account, bool) control.Result {
+			startCalls.Add(1)
+			return control.Result{OK: true}
+		}
+		got := s.handleRecoveryJob(context.Background(), p, hmesync.RecoveryJob{ID: "job-restr-1", SourceID: source})
+		if got != "local_unavailable" || startCalls.Load() != 0 || workerCalls.Load() != 0 {
+			t.Fatalf("restricted account should not auto-start: got=%q startCalls=%d workerCalls=%d", got, startCalls.Load(), workerCalls.Load())
+		}
+	})
+
+	t.Run("manual-verification-account-never-auto-restarts", func(t *testing.T) {
+		s, p, _, source, workerCalls, startCalls, _ := setup(t, "apple_login", Status{PID: os.Getpid(), State: "awaiting_sms", Running: true, Authenticated: false, VerificationRequired: true}, true)
+		s.startRecoveryAccount = func(context.Context, *Account, bool) control.Result {
+			startCalls.Add(1)
+			return control.Result{OK: true}
+		}
+		got := s.handleRecoveryJob(context.Background(), p, hmesync.RecoveryJob{ID: "job-otp-1", SourceID: source})
+		if got != "local_unavailable" || startCalls.Load() != 0 || workerCalls.Load() != 0 {
+			t.Fatalf("awaiting_sms account should not auto-restart: got=%q startCalls=%d workerCalls=%d", got, startCalls.Load(), workerCalls.Load())
+		}
+	})
+
+	t.Run("failed-auto-login-obeys-per-account-cooldown", func(t *testing.T) {
+		s, p, _, source, workerCalls, startCalls, _ := setup(t, "apple_login", Status{State: "failed", Running: false, Authenticated: false}, true)
+		s.startRecoveryAccount = func(context.Context, *Account, bool) control.Result {
+			startCalls.Add(1)
+			return control.Result{OK: false, Message: "failed"}
+		}
+		for i := 0; i < 2; i++ {
+			got := s.handleRecoveryJob(context.Background(), p, hmesync.RecoveryJob{ID: "job-cool-1", SourceID: source})
+			if got != "local_unavailable" {
+				t.Fatalf("attempt %d: expected local_unavailable, got %q", i, got)
+			}
+		}
+		if startCalls.Load() != 1 || workerCalls.Load() != 0 {
+			t.Fatalf("cooldown did not prevent repeated auto-login: startCalls=%d workerCalls=%d", startCalls.Load(), workerCalls.Load())
+		}
+	})
 }

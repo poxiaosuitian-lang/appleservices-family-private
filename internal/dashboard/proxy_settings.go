@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Laky-64/appleservices/gsa"
+	"github.com/Laky-64/appleservices/internal/atomicfile"
 	"github.com/Laky-64/appleservices/internal/control"
 	"github.com/Laky-64/appleservices/internal/itunesstatus"
 	xproxy "golang.org/x/net/proxy"
@@ -102,7 +103,7 @@ func (s *Server) saveGlobalProxyLocked(cfg globalProxyConfig) error {
 	if err != nil {
 		return errors.New("无法保存全局代理配置")
 	}
-	if err := os.Rename(cleanup, s.globalProxyPath()); err != nil {
+	if err := atomicfile.Replace(cleanup, s.globalProxyPath()); err != nil {
 		return errors.New("无法更新全局代理配置")
 	}
 	return nil

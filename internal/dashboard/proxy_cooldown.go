@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Laky-64/appleservices/gsa"
+	"github.com/Laky-64/appleservices/internal/atomicfile"
 	"github.com/Laky-64/appleservices/internal/control"
 )
 
@@ -136,7 +137,7 @@ func (s *Server) saveProxyCooldownLocked(state proxyCooldownFile) error {
 	if err != nil {
 		return err
 	}
-	return os.Rename(cleanup, s.proxyCooldownPath())
+	return atomicfile.Replace(cleanup, s.proxyCooldownPath())
 }
 
 func isIPInCooldown(state proxyCooldownFile, ip string, now time.Time) bool {

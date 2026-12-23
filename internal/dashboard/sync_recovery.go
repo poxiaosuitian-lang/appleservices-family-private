@@ -8,8 +8,17 @@ import (
 	"sort"
 	"time"
 
+	"github.com/Laky-64/appleservices/internal/accountstate"
 	"github.com/Laky-64/appleservices/internal/control"
 	"github.com/Laky-64/appleservices/internal/hmesync"
+)
+
+var (
+	recoveryAutoLoginCooldown = 5 * time.Minute
+	recoveryInitialWaitWindow = 20 * time.Second
+	recoveryAutoLoginTimeout  = 75 * time.Second
+	recoveryLaunchGrace       = 8 * time.Second
+	recoveryPollInterval      = 500 * time.Millisecond
 )
 
 type recoveryClient interface {
@@ -428,21 +437,7 @@ func (s *Server) handleRecoveryJob(ctx context.Context, p syncProfile, job hmesy
 	if !permitted || ctx.Err() != nil {
 		return "local_unavailable"
 	}
-	deadline := time.Now().Add(20 * time.Second)
-	status := s.accountStatus(account)
-	for (!status.Running || !status.Authenticated) && time.Now().Before(deadline) && ctx.Err() == nil {
-		account.mu.Lock()
-		launching := account.launching
-		account.mu.Unlock()
-		if !launching && !status.Running {
-			break
-		}
-		if !waitRecovery(ctx, 500*time.Millisecond) {
-			return "local_unavailable"
-		}
-		status = s.accountStatus(account)
-	}
-	if !status.Running || !status.Authenticated {
+	if !s.ensureAccountOnlineForRecovery(ctx, p, account) {
 		return "local_unavailable"
 	}
 	previous, reserved := s.reserveRecovery(p, job)
@@ -553,4 +548,172 @@ func recoveryAttemptKey(job hmesync.RecoveryJob) string {
 		return job.SourceID + ":web"
 	}
 	return job.SourceID
+}
+
+func isRecoveryManualVerificationStatus(status Status) bool {
+	if status.VerificationRequired {
+		return true
+	}
+	switch status.State {
+	case "verification_required", "awaiting_device_code", "awaiting_sms", "awaiting_existing_sms", "awaiting_account_validation":
+		return true
+	default:
+		return false
+	}
+}
+
+func isRecoveryInProgressState(state string) bool {
+	switch state {
+	case "", "starting", "initializing", "signing_in", "auto_reconnecting":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) allowRecoveryAutoLogin(account *Account) bool {
+	if account == nil || account.ID == "" {
+		return false
+	}
+	now := s.proxyNow()
+	if prev, ok := s.recoveryAutoLoginAt.Load(account.ID); ok {
+		if ts, ok := prev.(time.Time); ok && now.Sub(ts) < recoveryAutoLoginCooldown {
+			return false
+		}
+	}
+	s.recoveryAutoLoginAt.Store(account.ID, now)
+	return true
+}
+
+// ensureAccountOnlineForRecovery ensures the bound local account worker is
+// running and authenticated before dispatching a server recovery action.
+// If the local account is offline or stuck unauthenticated (and not restricted
+// or awaiting manual verification), it automatically launches a bounded
+// saved-session / saved-password login and waits for it to come online.
+func (s *Server) ensureAccountOnlineForRecovery(ctx context.Context, p syncProfile, account *Account) bool {
+	if account == nil || ctx.Err() != nil {
+		return false
+	}
+	isLaunching := func() bool {
+		account.mu.Lock()
+		defer account.mu.Unlock()
+		return account.launching
+	}
+
+	status := s.accountStatus(account)
+	if status.Running && status.Authenticated {
+		return true
+	}
+	if s.accountBlockedFromAutoResume(account) || accountstate.Restricted(status.State) || isRecoveryManualVerificationStatus(status) {
+		return false
+	}
+
+	// Phase 1: if the worker is already launching or mid-login, wait briefly first.
+	if isLaunching() || (status.Running && isRecoveryInProgressState(status.State)) {
+		deadline := time.Now().Add(recoveryInitialWaitWindow)
+		for (!status.Running || !status.Authenticated) && time.Now().Before(deadline) && ctx.Err() == nil {
+			if s.accountBlockedFromAutoResume(account) || accountstate.Restricted(status.State) || isRecoveryManualVerificationStatus(status) {
+				return false
+			}
+			if !isLaunching() && (!status.Running || !isRecoveryInProgressState(status.State)) {
+				break
+			}
+			if !waitRecovery(ctx, recoveryPollInterval) {
+				return false
+			}
+			status = s.accountStatus(account)
+		}
+		if status.Running && status.Authenticated {
+			return true
+		}
+		if s.accountBlockedFromAutoResume(account) || accountstate.Restricted(status.State) || isRecoveryManualVerificationStatus(status) {
+			return false
+		}
+	}
+
+	// Phase 2: local account is offline or stuck unauthenticated; automatically
+	// restore/re-login using saved credentials if permitted and off cooldown.
+	if ctx.Err() != nil {
+		return false
+	}
+	canResume := savedLoginReady(account.Dir, account.AppleID)
+	canPassword := hasSavedLoginPassword(account.Dir, account.AppleID)
+	if !canResume && !canPassword {
+		return false
+	}
+	if !s.allowRecoveryAutoLogin(account) {
+		return false
+	}
+
+	resume := canResume
+	if status.Running && !status.Authenticated {
+		if canPassword {
+			// Full startAccount cleanly stops the stuck unauthenticated worker
+			// and starts a fresh login using the saved DPAPI password.
+			resume = false
+		} else if canResume {
+			if s.startRecoveryAccount == nil {
+				stopCtx, stopCancel := context.WithTimeout(ctx, 15*time.Second)
+				_ = s.stopIn(stopCtx, account.Dir)
+				stopCancel()
+			}
+			resume = true
+		} else {
+			return false
+		}
+	}
+
+	s.setRecoveryStatus(p.ID, "recovering", "本机账号未登录，正在自动完成本机登录后补登服务器")
+	oldPID := status.PID
+	launchAt := time.Now()
+	launch := func(launchCtx context.Context) control.Result {
+		if s.startRecoveryAccount != nil {
+			return s.startRecoveryAccount(launchCtx, account, resume)
+		}
+		if resume {
+			return s.startSavedAccount(launchCtx, account)
+		}
+		return s.startAccount(launchCtx, account, credentials{AppleID: account.AppleID})
+	}
+
+	launchDeadline := time.Now().Add(min(15*time.Second, recoveryAutoLoginTimeout))
+	var startRes control.Result
+	for {
+		launchCtx, launchCancel := context.WithTimeout(ctx, 30*time.Second)
+		startRes = launch(launchCtx)
+		launchCancel()
+		if startRes.OK || startRes.Message != "正在启动，请稍等" || !time.Now().Before(launchDeadline) || ctx.Err() != nil {
+			break
+		}
+		if !waitRecovery(ctx, recoveryPollInterval) {
+			return false
+		}
+	}
+	if !startRes.OK {
+		return false
+	}
+
+	// Phase 3: wait for the auto-started local worker to reach online.
+	readyDeadline := time.Now().Add(recoveryAutoLoginTimeout)
+	for time.Now().Before(readyDeadline) && ctx.Err() == nil {
+		status = s.accountStatus(account)
+		if status.Running && status.Authenticated {
+			s.setRecoveryStatus(p.ID, "recovering", "本机账号已自动上线，正在恢复服务器登录")
+			return true
+		}
+		if s.accountBlockedFromAutoResume(account) || accountstate.Restricted(status.State) || isRecoveryManualVerificationStatus(status) {
+			return false
+		}
+		if !isLaunching() && !status.Running {
+			workerUpdated := (status.PID != 0 && status.PID != oldPID) || status.UpdatedAt.After(launchAt)
+			if workerUpdated || time.Since(launchAt) >= recoveryLaunchGrace {
+				return false
+			}
+		}
+		if !waitRecovery(ctx, recoveryPollInterval) {
+			return false
+		}
+	}
+	status = s.accountStatus(account)
+	return status.Running && status.Authenticated
 }

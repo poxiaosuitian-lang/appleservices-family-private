@@ -1908,7 +1908,7 @@ func run() (runErr error) {
 			}
 			pendingMu.Unlock()
 			if saveErr := status.save(*dir); saveErr != nil {
-				return saveErr
+				writeRuntimeDiagnostic(os.Stderr, time.Now(), "Warning: could not save runtime status after push disconnect; keeping worker running.")
 			}
 			writeRuntimeDiagnostic(os.Stderr, time.Now(), "Push connection ended; retaining the authenticated session and retrying: reason="+pushFailureKind(err))
 			scheduleReconnect()
@@ -1946,7 +1946,7 @@ func run() (runErr error) {
 				writeRuntimeDiagnostic(os.Stderr, time.Now(), "Push connection restored with the existing token; account session retained.")
 			}
 			if err := status.save(*dir); err != nil {
-				return err
+				writeRuntimeDiagnostic(os.Stderr, time.Now(), "Warning: could not save runtime status after push reconnect; keeping worker running.")
 			}
 			if result.err == nil && renewalRecovery.schedulePostPush(postPushRecoveryDelay(*dir, accountID)) {
 				if status.State == "reconnect_required" || status.State == "refresh_failed" {
@@ -2074,7 +2074,7 @@ func run() (runErr error) {
 				}
 				status.PairingUnsupported = false
 				if err := status.save(*dir); err != nil {
-					return err
+					writeRuntimeDiagnostic(os.Stderr, time.Now(), "Warning: could not save runtime status after circle event; keeping worker running.")
 				}
 			}
 			if event.Command == 1200 {
